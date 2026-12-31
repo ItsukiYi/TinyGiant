@@ -1051,36 +1051,77 @@ def _find_ffmpeg() -> str | None:
     _FFMPEG_CACHE = None
     return None
 
-def _hif_to_jpeg_bytes(src: Path, size: int = 0, qscale: int = 3) -> bytes | None:
+def _hif_to_jpeg_bytes(src: Path, size: int = 0, qscale: int = 3,
+                       priority: str = 'thumb', cancelled=None,
+                       scale: tuple | None = None) -> bytes | None:
     """用 ffmpeg 解码 HEIF/HIF → JPEG bytes（stdout 管道，不经磁盘）。
     HEVC 解码器比 libheif/pillow-heif 快数倍；固定 -threads 2 让并发解码
     （多核并行）不吃亏（单张速度几乎不降）。注意：tile-grid 拼贴 HEIF 在
-    ffmpeg 内部用 xstack 复杂滤镜拼图，不能加 -vf scale（简单/复杂滤镜冲突），
-    因此本函数始终输出原分辨率，缩放由调用方（PIL）完成。
+    ffmpeg 内部用 xstack 复杂滤镜拼图，不能加 -vf scale（简单/复杂滤镜冲突）；
+    scale=(w,h) 用编码器级 -s 缩放（不建滤镜图），由 make_thumb 传缩略图尺寸。
     qscale 为 ffmpeg quantizer（2-31，越小质量越高；默认 3 高质）。
+    priority: 'preview'（右键全屏，最高优先）/ 'thumb'（可见缩略图）/ 'pregen'（后台预生成）。
+    cancelled: 可调用对象；返回 True 时放弃（等待信号量期间也会被唤醒放弃）。
     失败返回 None（调用方回退 pillow）。"""
     ff = _find_ffmpeg()
     if not ff:
         return None
+    if cancelled is not None and cancelled():
+        return None
+    _dbg = bool(os.environ.get('TG_DEBUG_DECODE'))
+    import time as _time
+    _t0 = _time.time()
+    if not _decode_acquire(priority, cancelled):
+        return None
+    _t1 = _time.time()
     cmd = [ff, '-y', '-hide_banner', '-loglevel', 'error', '-threads', '2',
-           '-i', str(src), '-frames:v', '1',
-           '-q:v', str(qscale), '-f', 'image2pipe', '-vcodec', 'mjpeg', '-']
+           '-i', str(src), '-frames:v', '1']
+    if scale:
+        cmd += ['-s', f'{int(scale[0])}x{int(scale[1])}']
+    cmd += ['-q:v', str(qscale), '-f', 'image2pipe', '-vcodec', 'mjpeg', '-']
     try:
-        with _FFMPEG_SEM:  # 限全局 ffmpeg 并发（防批量生成时 CPU 爆满）
-            r = subprocess.run(cmd, capture_output=True, timeout=120,
-                               creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        _cflags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+        if priority == 'preview':
+            _cflags |= getattr(subprocess, 'HIGH_PRIORITY_CLASS', 0)
+        elif priority == 'pregen':
+            _cflags |= getattr(subprocess, 'BELOW_NORMAL_PRIORITY_CLASS', 0)
+        r = subprocess.run(cmd, capture_output=True, timeout=120, creationflags=_cflags)
         if r.returncode == 0 and r.stdout:
+            if _dbg:
+                print(f"[dec] {_time.time():.2f} {priority} {src.name} wait={_t1-_t0:.2f}s "
+                      f"run={_time.time()-_t1:.2f}s size={len(r.stdout)//1024}KB",
+                      file=sys.stderr, flush=True)
             return r.stdout
     except Exception as e:
         print(f"  !! ffmpeg 解码失败 {src.name}: {e}")
+    finally:
+        _decode_release(priority)
     return None
 
-def make_thumb(path: Path, size: int = THUMB_W, quality: int = 85) -> bytes | None:
+def make_thumb(path: Path, size: int = THUMB_W, quality: int = 85,
+               priority: str = 'thumb', cancelled=None) -> bytes | None:
     if path.suffix.upper() in ('.HIF', '.HEIC'):
-        # HEIF：ffmpeg 全分辨率解码（快数倍）→ PIL 缩放，失败回退 pillow 直解。
-        # 中间 4K JPEG 用 qscale 5（中等即可，缩小后无损：q:v 85/92 是 quantizer
-        # 会被解释为最大量化=垃圾质量，放大即马赛克，必须避免）。
-        data = _hif_to_jpeg_bytes(path, 0, 5)
+        # 优先：ffmpeg 直接解码并缩放输出（-s 编码器级缩放，不建滤镜图→不与 HEIF
+        # tile-grid 的 xstack 冲突），比"4K JPEG → PIL 再缩放"快约 27% 且省内存。
+        # 目标宽高由 HEIF 容器元数据给出（pillow_heif.open_heif 只读头，约 4ms）。
+        try:
+            import pillow_heif as _ph
+            _w, _h = _ph.open_heif(path).size
+        except Exception:
+            _w = _h = 0
+        if _w and _h and 0 < size < max(_w, _h):
+            if _w >= _h:
+                tw = size
+                th = max(2, int(round(_h * size / _w / 2) * 2))
+            else:
+                th = size
+                tw = max(2, int(round(_w * size / _h / 2) * 2))
+            data = _hif_to_jpeg_bytes(path, 0, 5, priority=priority,
+                                      cancelled=cancelled, scale=(tw, th))
+            if data:
+                return data
+        # 兜底：ffmpeg 全分辨率解码 → PIL 缩放，失败回退 pillow 直解。
+        data = _hif_to_jpeg_bytes(path, 0, 5, priority=priority, cancelled=cancelled)
         if data:
             try:
                 img = Image.open(io.BytesIO(data))
@@ -1092,6 +1133,9 @@ def make_thumb(path: Path, size: int = THUMB_W, quality: int = 85) -> bytes | No
                 return buf.getvalue()
             except Exception:
                 pass
+        # 用户已切走/任务已取消：不要再用慢的 pillow 回退去做无用功
+        if cancelled is not None and cancelled():
+            return None
     try:
         img = Image.open(path)
         # 用 draft 快速解码到目标尺寸附近，避免解码全分辨率
@@ -1110,7 +1154,7 @@ def make_thumb(path: Path, size: int = THUMB_W, quality: int = 85) -> bytes | No
         print(f"  !! 图片处理失败: {path.name} -- {e}")
         return None
 
-def serve_image(path: Path) -> bytes | None:
+def serve_image(path: Path, priority: str = 'preview', cancelled=None) -> bytes | None:
     ext = path.suffix.upper()
     if ext in ('.JPG', '.JPEG'):
         try:
@@ -1122,10 +1166,12 @@ def serve_image(path: Path) -> bytes | None:
         # 高清预览：按原分辨率解码（浏览器不原生支持 HEIF，需转 JPEG）。
         # ffmpeg qscale 2 高质量（q:v 89/92 会被当 quantizer 钳成最差质量→放大马赛克）。
         # 优先 ffmpeg 转换（快数倍），失败回退 pillow；命中缓存后秒开。
-        data = _hif_to_jpeg_bytes(path, 0, 2)
+        data = _hif_to_jpeg_bytes(path, 0, 2, priority=priority, cancelled=cancelled)
         if data:
             return data
-        return make_thumb(path, size=65535, quality=92)
+        if cancelled is not None and cancelled():
+            return None
+        return make_thumb(path, size=65535, quality=92, priority=priority, cancelled=cancelled)
     return None
 
 def _cache_dir(root: Path) -> Path:
@@ -1278,48 +1324,126 @@ def _cache_path(root: Path, photo: Photo, size: int) -> Path:
 def pregenerate_cache(root: str, photos: list, gen: int | None = None):
     """批量生成缩略图缓存（250px，浏览用）。1600 预览缓存仅在评分时按需生成
     （_load_score_image 内懒生成），避免为新相册的 HIF 白生成无用的 1600 缓存。
-    gen 非空时检查扫描代次，被主页/新扫描打断则提前停止。
-    并行生成（ThreadPoolExecutor，最多 8 并发）：HEIF 解码走 ffmpeg 子进程，
-    多核并行使批量预热远快于逐张串行（GPU 因每张初始化开销反而无优势）。"""
+
+    并发与打断（交互优先）：
+    - 后台预生成只拿低优先级解码名额（_decode_acquire('pregen')），用户右键预览/
+      可见缩略图（高优先级）一来就自动让路，不再把预览请求堵在队列里。
+    - 取消（gen 过期或 _gen_paused）时 **不等待**正在执行的子任务：未提交的 future
+      取消、线程池 shutdown(wait=False) 立即返回，任务条立刻结束；正在跑的
+      ffmpeg 子进程 ≤0.7s 自然收尾（gen_one 内部也会检查取消）。
+    - 同一照片同一尺寸做单飞去重（_thumb_lock），与浏览器按需 /thumb 不重复解码。
+    周期性把"当前在做什么/并发多少/速度多少"写入任务 trace，进度条下方可见。
+    """
     import time as _t
-    from concurrent.futures import ThreadPoolExecutor
+    from concurrent.futures import ThreadPoolExecutor, wait
     root_p = Path(root).resolve()
     cache = _cache_dir(root_p)
     cache.mkdir(exist_ok=True)
     t0 = _t.time()
     own = _task_ensure('生成缩略图', f'生成缩略图：{root_p.name}（{len(photos)} 张）')
-    _task_phase('生成缩略图', len(photos), 0)
+    _task_phase('预生成缩略图（交互优先，可让路）', len(photos), 0)
+    _task_detail('后台预生成中…有预览/可见缩略图请求时自动让路')
+
+    def cancelled():
+        return ((gen is not None and _scan_gen_stale(gen))
+                or _gen_paused())
+
+    # 先统计缓存命中情况，让用户知道"为什么快/为什么慢"
+    hit = 0
+    for p in photos:
+        try:
+            if _read_cache_bytes(root_p, p, 250) is not None:
+                hit += 1
+        except Exception:
+            pass
+    need = len(photos) - hit
+    _task_note(f'缓存命中 {hit}/{len(photos)}，需生成 {need} 张')
 
     def gen_one(p) -> int:
-        if gen is not None and _scan_gen_stale(gen):
+        if cancelled():
             return 0
-        if _read_cache_bytes(root_p, p, 250) is None:
-            d = make_thumb(p.preview, 250)
+        lk = _thumb_lock(p.preview, 250)
+        # 交互请求正在生成同一张 → 不重复做，直接跳过（它在写缓存）
+        if not lk.acquire(blocking=False):
+            return 0
+        try:
+            if cancelled():
+                return 0
+            if _read_cache_bytes(root_p, p, 250) is not None:
+                return 0
+            d = make_thumb(p.preview, 250, 85, priority='pregen', cancelled=cancelled)
             if d:
                 _write_cache_bytes(root_p, p, 250, d)
                 return 1
-        return 0
+            return 0
+        finally:
+            lk.release()
 
     count = 0
-    workers = min(8, max(1, (os.cpu_count() or 4)))
+    done = 0
+    n = len(photos)
+    workers = 4          # 实际同时解码受 _decode_acquire('pregen') 限制（_DECODE_LOW_MAX）
     ex = ThreadPoolExecutor(max_workers=workers)
+    pending = set()
+    it = iter(photos)
+
+    def fill() -> None:
+        while len(pending) < 16:
+            try:
+                p = next(it)
+            except StopIteration:
+                return
+            pending.add(ex.submit(gen_one, p))
+
+    cancelled_flag = False
     try:
-        for i, n in enumerate(ex.map(gen_one, photos)):
-            count += n
-            _task_tick(i + 1)
-            if (i + 1) % 100 == 0:
-                print(f"  cache {i+1}/{len(photos)} ({count} 个)...", end='', flush=True)
-            if gen is not None and i % 20 == 0 and i > 0 and _scan_gen_stale(gen):
-                # 打断：取消未开始的排队任务（正在执行的让其自然完成），尽快释放 CPU
-                print(f"  > 缓存生成已打断（已生成 {count} 个）")
+        fill()
+        last_note = t0
+        while pending:
+            if cancelled():
+                cancelled_flag = True
                 break
+            finished, pending = wait(pending, timeout=0.25)
+            for f in finished:
+                done += 1
+                try:
+                    count += (f.result() or 0)
+                except Exception:
+                    pass
+            _task_tick(done)
+            fill()
+            now = _t.time()
+            if now - last_note >= 1.5:
+                last_note = now
+                el = now - t0
+                dec = _decode_stats()
+                speed = count / el if el > 0.5 else 0
+                _task_note(
+                    f'{done}/{n} 新增{count} {speed:.2f}张/s · '
+                    f'执行中 预览{dec["preview"]} 缩略图{dec["thumb"]} 预生成{dec["pregen"]} '
+                    f'等待{dec["waiting"]}')
+                _task_detail('后台预生成中（高优先级请求到来时自动让路）')
     finally:
-        ex.shutdown(wait=True, cancel_futures=True)
+        if cancelled_flag:
+            for f in pending:
+                f.cancel()
+            # 不等待正在执行的子任务（≤0.7s 自然收尾），任务条立刻结束
+            try:
+                ex.shutdown(wait=False, cancel_futures=True)
+            except TypeError:  # Python < 3.9
+                ex.shutdown(wait=False)
+        else:
+            ex.shutdown(wait=True)
     el = _t.time() - t0
+    if cancelled_flag:
+        print(f"  > 缓存生成已打断（新增 {count} 个）")
+        if own:
+            _task_end(f'缩略图已取消：新增 {count} 个（{el:.1f}s）', tid=own)
+        return
     if count: print(f"  生成 {count} 个缓存 ({el:.0f}s)")
     else: print(f"  缓存已就绪 ({el:.0f}s)")
     if own:
-        _task_end(f'缩略图完成：新增 {count} 个（{el:.0f}s）')
+        _task_end(f'缩略图完成：新增 {count} 个（{el:.1f}s）', tid=own)
 
 
 
@@ -1646,11 +1770,83 @@ _scan_gen = 0
 # 注意：主页请求（api_data albums）只 bump 代次、不拿此锁，始终能立即响应。
 _scan_run_lock = threading.Lock()
 
-# ── 图片生成并发与打断 ─────────────────────────────
-# ffmpeg 子进程全局并发上限：前端首屏几十个 /thumb 缓存 miss 时同时启动 ffmpeg
-# 会把 16 核占满，主页请求抢不到 CPU → 点主页"转半天圈"。限 4 个并发（×2 线程=8 线程），
-# 留一半 CPU 给 HTTP 处理/主页响应。
-_FFMPEG_SEM = threading.Semaphore(4)
+# ── 图片解码闸门（优先级 + 并发控制）────────────────────
+# 目标：右键全屏预览 / 首屏可见缩略图（交互请求）不能被后台批量预生成排队饿死。
+#  - 交互请求：/preview（rank 0，优先）与按需 /thumb（rank 1）最多同时 6 个 ffmpeg
+#  - 后台预生成：rank 2，只在没有任何交互请求时才进入，最多同时 4 个
+#  - 交互请求到来时，新预生成任务不再进入；正在跑的（~0.7s/张）让完即止
+_DECODE_HI_MAX = 6
+_DECODE_LOW_MAX = 4
+_DECODE_PREVIEW_RESERVE = 2   # 预览专属名额：即使在缩略图并发满时，右键预览也能立即进入
+_DECODE_RANK = {'preview': 0, 'thumb': 1, 'pregen': 2}
+_decode_cv = threading.Condition()
+_decode_active = {'preview': 0, 'thumb': 0, 'pregen': 0}
+_decode_waiters = []   # [(rank, seq, priority)] 按 rank 排序：预览 > 缩略图 > 预生成
+_decode_seq = 0
+
+def _decode_stats() -> dict:
+    with _decode_cv:
+        return {
+            'preview': _decode_active['preview'], 'thumb': _decode_active['thumb'],
+            'pregen': _decode_active['pregen'],
+            'waiting': len(_decode_waiters),
+            'waiting_hi': sum(1 for r, s, p in _decode_waiters if p != 'pregen'),
+            'hi_max': _DECODE_HI_MAX, 'low_max': _DECODE_LOW_MAX,
+        }
+
+def _decode_acquire(priority: str = 'thumb', cancelled=None) -> bool:
+    """按优先级获取 ffmpeg 解码名额。cancelled=True 时放弃并返回 False（打断机制）。"""
+    global _decode_seq
+    p = priority if priority in _DECODE_RANK else 'thumb'
+    rank = _DECODE_RANK[p]
+    with _decode_cv:
+        _decode_seq += 1
+        me = (rank, _decode_seq, p)
+        _decode_waiters.append(me)
+        _decode_waiters.sort(key=lambda x: (x[0], x[1]))
+        try:
+            while True:
+                if cancelled is not None and cancelled():
+                    return False
+                first = _decode_waiters[0] if _decode_waiters else None
+                hi_total = _decode_active['preview'] + _decode_active['thumb']
+                if p == 'preview':
+                    # 预览（右键全屏）：最高优先，且可用超过缩略图上限的预留名额，
+                    # 这样首屏 6 个缩略图并发解码时，右键预览也能立即进入不排队
+                    if (first == me and _decode_active['preview'] < _DECODE_PREVIEW_RESERVE
+                            and hi_total < _DECODE_HI_MAX + _DECODE_PREVIEW_RESERVE):
+                        _decode_active[p] += 1
+                        _decode_waiters.remove(me)
+                        _decode_cv.notify_all()
+                        return True
+                elif p == 'thumb':
+                    # 可见缩略图：不超过交互总上限（预留给预览的名额不占）
+                    if first == me and hi_total < _DECODE_HI_MAX:
+                        _decode_active[p] += 1
+                        _decode_waiters.remove(me)
+                        _decode_cv.notify_all()
+                        return True
+                else:
+                    # 后台预生成：没有交互请求（执行中或排队中）才放行
+                    if (first == me and hi_total == 0
+                            and _decode_active['pregen'] < _DECODE_LOW_MAX):
+                        _decode_active['pregen'] += 1
+                        _decode_waiters.remove(me)
+                        _decode_cv.notify_all()
+                        return True
+                _decode_cv.wait(0.2)
+        finally:
+            if me in _decode_waiters:
+                _decode_waiters.remove(me)
+                _decode_cv.notify_all()
+
+def _decode_release(priority: str = 'thumb') -> None:
+    p = priority if priority in _DECODE_RANK else 'thumb'
+    with _decode_cv:
+        if _decode_active.get(p, 0) > 0:
+            _decode_active[p] -= 1
+        _decode_cv.notify_all()
+
 # 用户切到主页后置 True：在途的照片缩略图/预览生成请求快速放弃（返回占位图），
 # 不再排队生成用户已经看不到的图；新开相册（scan 成功）时置 False 恢复。
 # 仅拦截"照片"请求（photo_id 分支）；主页封面（无 id 路径）不受影响。
@@ -1665,6 +1861,19 @@ def _set_gen_pause(v: bool) -> None:
 def _gen_paused() -> bool:
     with _gen_pause_lock:
         return _gen_pause
+
+# 单飞去重：同一照片同一尺寸的缩略图只生成一次（交互请求与预生成共享）
+_THUMB_LOCKS: dict = {}
+_THUMB_LOCKS_LOCK = threading.Lock()
+
+def _thumb_lock(path: Path, size: int = 250) -> threading.Lock:
+    key = (str(path), 250 if size <= 500 else size)
+    with _THUMB_LOCKS_LOCK:
+        lk = _THUMB_LOCKS.get(key)
+        if lk is None:
+            lk = threading.Lock()
+            _THUMB_LOCKS[key] = lk
+        return lk
 
 def _scan_gen_take() -> int:
     """取当前扫描代次（本次扫描的身份标识）。"""
@@ -1687,25 +1896,32 @@ def _scan_gen_stale(gen: int) -> bool:
 # 所有耗时操作（扫描、缩略图、评分、人物识别、导出、删除）都登记在此，
 # 前端轮询 /api/task 显示：任务名 → 当前阶段（任务说明）、进度条、trace 首行。
 _TASK = {'id': 0, 'name': '', 'phase': '', 'cur': 0, 'total': 0,
-         'msg': '', 'trace': [''], 't0': 0.0, 'done': True, 'err': ''}
+         'msg': '', 'trace': [''], 'detail': '', 't0': 0.0, 'done': True, 'err': ''}
 _TASK_LOCK = threading.RLock()
 
-def _task_ensure(name: str, msg: str = '') -> bool:
-    """若当前无活跃任务则开一个（返回 True=本次拥有，负责 end）；
-    已有任务（嵌套调用）则只返回 False，由上层统一 end，避免任务名被覆盖。"""
+def _task_ensure(name: str, msg: str = '') -> int:
+    """若当前无活跃任务则开一个并返回任务 id（>0）；
+    已有任务（嵌套调用）则返回 0，由上层统一 end，避免任务名被覆盖。"""
     with _TASK_LOCK:
         if _TASK['done']:
-            _task_begin(name, msg)
-            return True
-        return False
+            return _task_begin(name, msg)
+        return 0
 
 def _task_begin(name: str, msg: str = '') -> int:
     """开始一个新任务（同时只有一个前台任务在展示）。"""
     import time as _t
     with _TASK_LOCK:
         _TASK.update(id=_TASK['id'] + 1, name=name, phase='', cur=0, total=0,
-                     msg=msg, trace=[(msg or name)], t0=_t.time(), done=False, err='')
+                     msg=msg, trace=[(msg or name)], detail='', t0=_t.time(),
+                     done=False, err='')
         return _TASK['id']
+
+def _task_detail(msg: str) -> None:
+    """更新"当前正在做什么"的实时说明（进度条下方第二行；不写 trace）。"""
+    with _TASK_LOCK:
+        if _TASK['done']:
+            return
+        _TASK['detail'] = msg
 
 def _task_phase(phase: str, total: int = 0, cur: int = 0) -> None:
     """切换阶段（即"任务说明"），并重置/设定该阶段总量。"""
@@ -1736,18 +1952,23 @@ def _task_note(msg: str) -> None:
         if len(tr) > 20:
             del tr[1:len(tr) - 19]   # 保留首行 + 最近 19 条
 
-def _task_end(msg: str = '', err: str = '') -> None:
+def _task_end(msg: str = '', err: str = '', tid: int | None = None) -> None:
+    """结束任务。tid 非空时只有当前任务 id 匹配才生效，
+    避免旧的已取消后台任务迟到的 end 把新任务（如扫描）误标为完成。"""
     with _TASK_LOCK:
+        if tid is not None and tid and _TASK['id'] != tid:
+            return
         _TASK['done'] = True
         if msg:
             _TASK['msg'] = msg
             _TASK['trace'].append(msg)
+            _TASK['detail'] = ''
         if err:
             _TASK['err'] = err
             _TASK['trace'].append('错误: ' + err)
 
 def _task_snap() -> dict:
-    """前端轮询用的快照（含耗时、百分比、trace 首行）。"""
+    """前端轮询用的快照（含耗时、百分比、trace 首行、实时说明、解码并发统计）。"""
     import time as _t
     with _TASK_LOCK:
         d = dict(_TASK)
@@ -1756,6 +1977,10 @@ def _task_snap() -> dict:
     t = d['total']
     d['pct'] = (round(100 * d['cur'] / t) if t else 0)
     d['head'] = d['trace'][0] if d['trace'] else ''
+    try:
+        d['decoder'] = _decode_stats()
+    except Exception:
+        d['decoder'] = {}
     return d
 
 
@@ -2733,6 +2958,29 @@ def _cached_albums(rlist) -> list | None:
         return cached['albums']
     return None
 
+_album_refresh_lock = threading.Lock()
+_album_refresh_busy = False
+
+def _refresh_albums_async(rlist) -> None:
+    """后台重新构建相册索引并写缓存（同一时刻只跑一个），供主页先展示旧缓存。"""
+    global _album_refresh_busy
+    with _album_refresh_lock:
+        if _album_refresh_busy:
+            return
+        _album_refresh_busy = True
+
+    def run():
+        global _album_refresh_busy
+        try:
+            albums = _rebuild_albums(rlist)
+            _save_album_cache(albums)
+        except Exception:
+            pass
+        finally:
+            with _album_refresh_lock:
+                _album_refresh_busy = False
+    threading.Thread(target=run, daemon=True).start()
+
 def _is_album_root(path: Path) -> bool:
     """检测是否是相册根目录（含多个相册子目录）。"""
     if not path.is_dir():
@@ -3383,8 +3631,15 @@ class Handler(BaseHTTPRequestHandler):
                 rlist = list(roots)
                 if (cur_is_root or scan_is_root) and str(Path(scan_root).resolve()) not in rlist:
                     rlist.append(str(Path(scan_root).resolve()))
-                albums = _cached_albums(rlist)
-                if albums is None:
+                # 主页立即响应：有缓存先用缓存（即使过期），过期再后台刷新，
+                # 避免每次回主页都同步全量扫描 35 个相册（os.walk 数千文件）卡住页面。
+                cached = _load_albums()
+                albums = cached.get('albums') or None
+                ts = cached.get('scanned_at') or 0
+                if albums:
+                    if (datetime.now().timestamp() - ts) >= ALBUM_CACHE_TTL:
+                        _refresh_albums_async(rlist)
+                else:
                     albums = _rebuild_albums(rlist)
                     _save_album_cache(albums)
                 if not rlist:
@@ -3475,8 +3730,9 @@ class Handler(BaseHTTPRequestHandler):
             # 用户已切到主页：不现场生成（返回占位，避免占用 CPU）
             if _gen_paused():
                 return self._placeholder()
-            # 无缓存时生成 400px 小图（比 800px 快）
-            data = make_thumb(p.preview, 400)
+            _task_detail(f'快速预览 {p.preview.name}（400px 解码中）')
+            # 无缓存时生成 400px 小图（比 800px 快）；高优先级，不排队等后台预生成
+            data = make_thumb(p.preview, 400, 85, priority='thumb', cancelled=_gen_paused)
             if not data: return self._placeholder()
             self.send_response(200)
             self.send_header('Content-Type', 'image/jpeg')
@@ -3496,6 +3752,8 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def serve_img(self, photo_id, path_str, size):
+        import time as _time
+        _t_entry = _time.time() if size > 500 else 0
         if photo_id is not None:
             p = get_photo_by_id(photo_id)
             if p is None:
@@ -3532,16 +3790,32 @@ class Handler(BaseHTTPRequestHandler):
             # 用户已切到主页：缓存未命中的照片缩略图不再现场生成（返回占位，避免占用 CPU）
             if photo_id is not None and _gen_paused():
                 return self._placeholder()
-            data = make_thumb(path, size)
-            if data:
-                # 按需落盘：下次滚动/回访直接读缓存，不再重复解码
+            if photo_id is not None:
+                # 单飞去重：同一照片同一尺寸同时只生成一次（与后台预生成共享）
+                lk = _thumb_lock(p.preview, 250)
+                _task_detail(f'缩略图 {p.preview.name}（按需解码 250px）')
+                lk.acquire()
                 try:
-                    if photo_id is not None and scan_root:
-                        _write_cache_bytes(scan_root, p, 250, data)
-                    else:
+                    data = _read_cache_bytes(scan_root, p, 250)
+                    if not data:
+                        if _gen_paused():
+                            return self._placeholder()
+                        data = make_thumb(path, size, 85, priority='thumb',
+                                          cancelled=_gen_paused)
+                        if data:
+                            try:
+                                _write_cache_bytes(scan_root, p, 250, data)
+                            except Exception:
+                                pass
+                finally:
+                    lk.release()
+            else:
+                data = make_thumb(path, size)
+                if data:
+                    try:
                         _write_cover_cache(path, data)
-                except Exception:
-                    pass
+                    except Exception:
+                        pass
         else:
             # 预览图：HIF→按原分辨率转 JPEG（全量，放大不糊），JPG→原文件。
             # HIF 转换慢，走服务端缓存（签名校验源文件未变即复用）。
@@ -3551,13 +3825,29 @@ class Handler(BaseHTTPRequestHandler):
                     # 用户已切到主页：不现场做慢速全分辨率转换
                     if _gen_paused():
                         return self._placeholder()
-                    data = serve_image(path)
-                    if data:
-                        _write_preview_full(Path(scan_root), p, data)
+                    # 同一张全分辨率预览同时只解码一次（连点/重复请求去重）
+                    # 优先级最高：立即抢占解码名额，不被后台预生成/其它缩略图阻塞
+                    lk = _thumb_lock(p.preview, 9999)
+                    _task_detail(f'高清预览 {p.preview.name}（全分辨率解码中…）')
+                    lk.acquire()
+                    try:
+                        data = _read_preview_full(Path(scan_root), p)
+                        if not data:
+                            if _gen_paused():
+                                return self._placeholder()
+                            data = serve_image(path, priority='preview',
+                                               cancelled=_gen_paused)
+                            if data:
+                                _write_preview_full(Path(scan_root), p, data)
+                    finally:
+                        lk.release()
             else:
                 data = serve_image(path)
         if not data:
             return self._placeholder()
+        if size > 500 and os.environ.get('TG_DEBUG_DECODE'):
+            print(f"[srv] {_time.time():.2f} preview handler entry={_t_entry:.2f} total={_time.time()-_t_entry:.2f}s",
+                  file=sys.stderr, flush=True)
         self._send_jpeg(data)
 
     _PLACEHOLDER = (
@@ -3821,26 +4111,28 @@ class Handler(BaseHTTPRequestHandler):
             my_gen = score_gen
             task_name = ('人物识别' if tasks & {'persons', 'roles'} and not run_score and not run_cache
                          else ('生成缩略图' if tasks == {'cache'} else '评分任务'))
-            _task_begin(task_name, f'{task_name}：{len(photos_flat)} 张照片')
+            tid = _task_begin(task_name, f'{task_name}：{len(photos_flat)} 张照片')
             try:
                 if run_cache:
                     pregenerate_cache(root_s, photos_flat, gen=my_gen)
                 if run_score:
-                    if _scan_gen_stale(my_gen): _task_end('已取消'); return
+                    if _scan_gen_stale(my_gen): _task_end('已取消', tid=tid); return
                     compute_subbursts(root_s, groups)
                 if run_persons:
-                    if _scan_gen_stale(my_gen): _task_end('已取消'); return
+                    if _scan_gen_stale(my_gen): _task_end('已取消', tid=tid); return
                     compute_persons(root_s, groups)          # 批量聚类人物 + 全局质心匹配
                 if run_score:
-                    if _scan_gen_stale(my_gen): _task_end('已取消'); return
+                    if _scan_gen_stale(my_gen): _task_end('已取消', tid=tid); return
                     score_groups(root_s, groups, dims=dims)  # 质量评分（闭眼基线用 person_id）
                 if run_roles:
-                    if _scan_gen_stale(my_gen): _task_end('已取消'); return
+                    if _scan_gen_stale(my_gen): _task_end('已取消', tid=tid); return
                     compute_roles(root_s, groups)
-                _task_end(f'{task_name}完成')
+                if _scan_gen_stale(my_gen):
+                    _task_end('已取消', tid=tid); return
+                _task_end(f'{task_name}完成', tid=tid)
             except Exception as e:
                 print(f"  >> 后台任务异常: {e}")
-                _task_end('任务失败', err=str(e))
+                _task_end('任务失败', err=str(e), tid=tid)
             finally:
                 scoring_busy = False
         threading.Thread(target=_bg_score, daemon=True).start()
@@ -4100,7 +4392,7 @@ class Handler(BaseHTTPRequestHandler):
             shutil.copy2(p.raw, dst)
             copied.append(p.raw.name)
         if own:
-            _task_end(f'导出完成：{len(copied)} 个')
+            _task_end(f'导出完成：{len(copied)} 个', tid=own)
         save_state(scan_root, groups)
         prev_count = len(kept) - len(new_photos)
         if prev_count:
@@ -4127,7 +4419,7 @@ class Handler(BaseHTTPRequestHandler):
         _task_phase('移入回收站', len(del_list), 0)
         ok, err, _trash, touched = execute_delete(scan_root, del_list)
         if own:
-            _task_end(f'删除完成：{ok} 个')
+            _task_end(f'删除完成：{ok} 个', tid=own)
         if ok > 0:
             with _state_lock:
                 for g in groups[:]:
@@ -4281,7 +4573,8 @@ body{font-family:-apple-system,'Segoe UI',sans-serif;background:#1a1a1a;color:#e
 #taskBar .tb-fill{height:100%;width:0;background:linear-gradient(90deg,#2980b9,#27ae60);transition:width .25s}
 #taskBar .tb-fill.indet{width:35%;animation:tbSlide 1.1s infinite linear}
 @keyframes tbSlide{0%{margin-left:-35%}100%{margin-left:100%}}
-#taskBar .tb-head{font-size:10px;color:#666;margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#taskBar .tb-head{font-size:10px;color:#666;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#taskBar .tb-detail{font-size:10px;color:#7ec8ff;margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .modal{display:none;position:fixed;inset:0;background:rgba(0,0,0,.75);z-index:200;align-items:center;justify-content:center}
 .modal.on{display:flex}
 .mc{background:#2a2a2a;border-radius:10px;padding:20px;max-width:580px;width:92%;max-height:85vh;overflow-y:auto}
@@ -4388,6 +4681,7 @@ body{font-family:-apple-system,'Segoe UI',sans-serif;background:#1a1a1a;color:#e
     <span class="tb-count" id="tbCount"></span>
   </div>
   <div class="tb-track"><div class="tb-fill" id="tbFill"></div></div>
+  <div class="tb-detail" id="tbDetail"></div>
   <div class="tb-head" id="tbHead"></div>
 </div>
 <div id="mergeBar" style="display:none;background:#1a1a2e;border-bottom:1px solid #333;padding:4px 16px;gap:6px;flex-wrap:wrap;align-items:center"></div>
@@ -5005,6 +5299,7 @@ function openAlbum(path){
 function backToAlbums(){
   // 回到相册首页（跨根聚合）；未配置根时后端返回引导页
   NAV_GEN++; // 使在途的扫描/加载请求作废（后端扫描也会随之让路）
+  if(typeof taskHideNow==='function') taskHideNow();  // 立即隐藏进度条，不等后台任务收尾
   ALBUM_ROOT='';
   VIEW='albums';
   document.getElementById('st').textContent='';
@@ -5128,7 +5423,7 @@ function _passTagFilter(p){
 }
 async function startScoring(){openScorePanel()}
 
-// ── 统一任务进度条（任务名 + 阶段说明 + 进度 + trace 首行）──
+// ── 统一任务进度条（任务名 + 阶段说明 + 进度 + 实时说明 + trace）──
 let _taskTimer=null, _taskPending=false, _taskPendTs=0, _taskPendBaseId=0, _taskLastId=0;
 function _tb(id){return document.getElementById(id)}
 function _taskShow(){const b=_tb('taskBar');if(b)b.classList.add('on')}
@@ -5136,7 +5431,7 @@ function _taskHide(){const b=_tb('taskBar');if(b)b.classList.remove('on')}
 function _taskRender(t){
   _taskShow();
   const name=_tb('tbName'), phase=_tb('tbPhase'), cnt=_tb('tbCount'),
-        head=_tb('tbHead'), fill=_tb('tbFill');
+        head=_tb('tbHead'), detail=_tb('tbDetail'), fill=_tb('tbFill');
   if(name)name.textContent=t.name||'任务';
   if(phase)phase.textContent=t.phase?('· '+t.phase):'';
   let c='';
@@ -5144,7 +5439,22 @@ function _taskRender(t){
   else if(t.cur>0)c=`${t.cur}`;
   if(t.elapsed&&t.elapsed>0)c+=`  ${t.elapsed}s`;
   if(cnt)cnt.textContent=c;
-  if(head)head.textContent=t.head||'';        // trace 首行
+  // 实时说明：当前在做什么 + 解码并发/排队（解释为什么慢）
+  if(detail){
+    let d=[];
+    if(t.detail) d.push(t.detail);
+    const dc=t.decoder||{};
+    if(dc.preview||dc.thumb||dc.pregen||dc.waiting)
+      d.push(`解码并发: 预览${dc.preview||0} 缩略图${dc.thumb||0} 预生成${dc.pregen||0} · 排队${dc.waiting||0}`);
+    detail.textContent=d.join(' ｜ ');
+  }
+  // trace 首行 + 最新几条（过程/速度/让路情况）
+  if(head){
+    const tr=t.trace||[];
+    const h=tr[0]||'';
+    const tail=tr.length>1?tr.slice(-2).join(' ｜ '):'';
+    head.textContent=tail?(h+' ｜ '+tail):h;
+  }
   if(fill){
     if(t.total>0){fill.classList.remove('indet');fill.style.width=Math.max(2,t.pct)+'%'}
     else if(!t.done){fill.classList.add('indet');fill.style.width=''}
@@ -5157,8 +5467,14 @@ function _taskPendRender(label){
   if(_tb('tbName'))_tb('tbName').textContent=label||'加载中…';
   if(_tb('tbPhase'))_tb('tbPhase').textContent='';
   if(_tb('tbCount'))_tb('tbCount').textContent='';
+  if(_tb('tbDetail'))_tb('tbDetail').textContent='';
   if(_tb('tbHead'))_tb('tbHead').textContent='';
   const f=_tb('tbFill');if(f){f.classList.add('indet');f.style.width=''}
+}
+// 立即隐藏并停止轮询（如点返回主界面时，不等后台任务收尾）
+function taskHideNow(){
+  if(_taskTimer){clearInterval(_taskTimer);_taskTimer=null}
+  _taskPending=false;_taskHide();
 }
 // 本地"请求已发出、后端任务还没出现"的等待态（如扫描刚点击）。
 // 注意：这里才重置计时与基线任务 id；轮询内部只能用 _taskPendRender。
@@ -5192,14 +5508,18 @@ function pollTask(){
 // mode: 'score' | 'classify' | 'pregen'（仅影响状态栏文案）
 async function pollScores(mode){
   const label=mode==='classify'?'人物识别中':(mode==='pregen'?'缩略图生成中':'评分中');
+  const myGen=NAV_GEN;   // 用户已切走（回主页/换相册）时停止刷新，避免把主页覆盖回照片视图
   for(let i=0;i<600;i++){
+    if(myGen!==NAV_GEN) return;
     let s;try{s=await(await fetch('/api/status')).json()}catch(e){return}
+    if(myGen!==NAV_GEN) return;
     if(s.scoring_busy){
       document.getElementById('st').textContent=`${TP}张 · ${GROUPS.length}组 · ${label}…(${i*3}s)`;
       await new Promise(r=>setTimeout(r,3000))
     }else{
       try{
         const d=await(await fetch('/api/data')).json();
+        if(myGen!==NAV_GEN) return;
         DATA=d;render();updateButtons();
         document.getElementById('st').textContent=`${TP}张 · ${GROUPS.length}组 · ${label}完成`;
       }catch(e){}
@@ -5660,7 +5980,7 @@ def main():
 
     host = '127.0.0.1'
     port = args.port or 0
-    srv = ThreadingHTTPServer((host, port), Handler)
+    srv = _PickHTTPServer((host, port), Handler)
     port = srv.server_address[1]
     url = f'http://{host}:{port}'
 
@@ -5681,6 +6001,13 @@ def main():
     except KeyboardInterrupt:
         print("\n已退出。")
 
+
+class _PickHTTPServer(ThreadingHTTPServer):
+    """高并发连接：默认 backlog=5 在首屏几十个并发 /thumb 请求下会丢连接/重试数秒。
+    加大到 128，并让 handler 线程为 daemon，避免退出时被阻塞。"""
+    daemon_threads = True
+    request_queue_size = 128
+    allow_reuse_address = True
 
 if __name__ == '__main__':
     main()

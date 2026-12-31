@@ -2047,5 +2047,110 @@ def test_api_albums_setup_add_remove_flow(tmp_path, monkeypatch):
         srv.shutdown()
 
 
+# ═══════════════════════════════════════════════════════════
+#  解码优先级闸门 / 异步打断 / 任务详情
+# ═══════════════════════════════════════════════════════════
+def test_decode_gate_interactive_not_blocked_by_pregen():
+    """交互请求（preview/thumb）不受后台预生成阻塞；高优先级名额有上限。"""
+    # 清空并恢复全局闸门状态
+    P._decode_active.update(preview=0, thumb=0, pregen=0)
+    P._decode_waiters.clear()
+    assert P._decode_acquire('pregen') is True
+    # 预生成占着名额时，交互请求仍可进入（不被预生成排队）
+    assert P._decode_acquire('thumb') is True
+    assert P._decode_stats()['thumb'] == 1
+    assert P._decode_stats()['pregen'] == 1
+    P._decode_release('thumb')
+    P._decode_release('pregen')
+    # 交互名额占满后，后台预生成不能进入（返回 False，不会傻等）
+    held = []
+    for _ in range(P._DECODE_HI_MAX):
+        assert P._decode_acquire('thumb') is True
+        held.append('thumb')
+    import time
+    t0 = time.time()
+    ok = P._decode_acquire('pregen', cancelled=lambda: time.time() - t0 > 0.3)
+    assert ok is False
+    for _ in held:
+        P._decode_release('thumb')
+
+
+def test_pregenerate_cache_nonblocking_cancel(tmp_path, monkeypatch):
+    """点主页取消预生成：不等正在执行的子任务，函数应立即返回并标记任务结束。"""
+    import threading, time
+    d = tmp_path / 'alb_b'; d.mkdir()
+    photos = [P.Photo(d / ('DSC%04d.jpg' % (i + 1))) for i in range(12)]
+
+    def slow_thumb(path, size, quality=85, priority='thumb', cancelled=None):
+        time.sleep(0.25)
+        return b'jpegdata'
+    monkeypatch.setattr(P, 'make_thumb', slow_thumb)
+    gen = P._scan_gen_bump()
+    t0 = time.time()
+    th = threading.Thread(target=lambda: P.pregenerate_cache(str(d), photos, gen=gen), daemon=True)
+    th.start()
+    time.sleep(0.15)
+    P._scan_gen_bump()   # 模拟点主页：过期
+    th.join(timeout=2.0)
+    elapsed = time.time() - t0
+    assert not th.is_alive()
+    assert elapsed < 1.5  # 不等待剩余任务全部跑完（12 张 × 0.25s / 4 并发会 >0.7s）
+    snap = P._task_snap()
+    assert snap['done'] is True
+
+
+def test_task_detail_and_decoder_stats():
+    """任务快照含实时说明 detail 与解码并发统计；旧任务 id 的 end 不会误结束新任务。"""
+    tid = P._task_begin('测试任务', '测试首行')
+    try:
+        P._task_detail('正在做某件慢事')
+        P._task_note('过程信息')
+        snap = P._task_snap()
+        assert snap['detail'] == '正在做某件慢事'
+        assert 'decoder' in snap and 'waiting' in snap['decoder']
+        assert snap['trace'][0] == '测试首行'
+        assert '过程信息' in snap['trace']
+        # 旧 tid 的 end 不应结束当前任务
+        P._task_end('旧任务收尾', tid=tid - 1)
+        assert P._task_snap()['done'] is False
+        P._task_end('完成', tid=tid)
+        assert P._task_snap()['done'] is True
+    finally:
+        P._task_end('清理结束')
+
+
+def test_home_returns_stale_album_cache_without_rebuild(tmp_path, monkeypatch):
+    """回主页时索引缓存过期也先返回旧缓存（后台刷新），不再同步全量 os.walk 卡住。"""
+    fake = tmp_path / 'g_home'; fake.mkdir()
+    monkeypatch.setattr(P, '_global_root_cache', None)
+    monkeypatch.setattr(P, '_roots_path', lambda: fake / 'roots.json')
+    monkeypatch.setattr(P, '_archived_path', lambda: fake / 'archived.json')
+    monkeypatch.setattr(P, 'scan_root', '')
+    monkeypatch.setattr(P, 'current_dir', '')
+    monkeypatch.setattr(P, 'groups', [])
+    root = tmp_path / 'camera'; root.mkdir()
+    monkeypatch.setattr(P, '_load_roots', lambda: [str(root)])
+    old_albums = [{'name': '旧缓存相册', 'path': str(root / 'a'), 'root': str(root),
+                   'photo_count': 10, 'cover_path': '', 'date': '26.1.1', 'persons': [], 'roles': [], 'state': ''}]
+    monkeypatch.setattr(P, '_load_albums', lambda: {'version': 2, 'scanned_at': 0, 'albums': old_albums})
+    called = {'refresh': 0, 'rebuild': 0}
+    monkeypatch.setattr(P, '_refresh_albums_async', lambda rlist: called.__setitem__('refresh', called['refresh'] + 1))
+    def _boom(rlist):
+        called['rebuild'] += 1
+        raise AssertionError('不应同步重建')
+    monkeypatch.setattr(P, '_rebuild_albums', _boom)
+
+    class H(P.Handler):
+        path = '/api/data?view=albums'
+        def __init__(self): pass
+        def _json(self, data, status=200): self._out = data
+    h = H()
+    h.api_data()
+    assert h._out['view'] == 'albums'
+    assert h._out['albums'] == old_albums       # 先展示旧缓存
+    assert called['rebuild'] == 0                # 没有同步重建
+    assert called['refresh'] == 1                # 触发后台刷新
+
+
 if __name__ == '__main__':
     pytest.main([__file__, '-v'])
