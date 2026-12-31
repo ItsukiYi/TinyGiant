@@ -794,7 +794,7 @@ def compute_roles(root, groups) -> None:
                 p.merge_pending = best_dist > _ROLE_CONFIRM
                 assigned += 1
     if assigned:
-        save_state(scan_root, groups)
+        save_state(session.scan_root, groups)
         print(f"  >> 角色自动归类 {assigned} 张 ({_t.time() - t0:.1f}s)")
 
 def score_groups(root, groups, dims=None) -> None:
@@ -1784,14 +1784,6 @@ def _cleanup_orphan_caches(root: Path, photos: list) -> int:
 #  HTTP 服务器
 # ═══════════════════════════════════════════════════════════
 
-groups: list[list[Photo]] = []
-photo_list: list[Photo] = []
-photo_dict: dict[int, Photo] = {}
-current_dir: str = ""
-scan_root: str = ""
-
-# 并发：groups/photo_list/photo_dict 的读写守卫
-_state_lock = threading.RLock()
 # 并发：MediaPipe landmarker 单例初始化与 detect 调用守卫（IMAGE 模式非线程安全）
 _mp_lock = threading.Lock()
 # 后台评分进行中标志
@@ -1824,13 +1816,23 @@ class CancelToken:
 
 
 class RuntimeSession:
-    """进程级运行时状态（单用户本地工具）：令牌、暂停标志、扫描串行锁。"""
+    """进程级运行时状态（单用户本地工具）：
+    - 控制面：取消令牌 token、paused 标志、scan_lock（串行扫描）
+    - 数据面：当前照片库会话 groups / photo_list / photo_dict / current_dir / scan_root
+      统一由 self.lock（RLock）守护。原先它们是散落的模块级全局变量。"""
 
     def __init__(self):
         self._lock = threading.Lock()
         self._token = CancelToken()
         self._paused = False
         self.scan_lock = threading.Lock()
+        # ── 照片库会话数据（原模块级全局变量）──
+        self.lock = threading.RLock()
+        self.groups: list = []          # list[list[Photo]]
+        self.photo_list: list = []      # 扁平照片列表
+        self.photo_dict: dict = {}      # {photo_id: Photo}
+        self.current_dir: str = ""      # 当前相册路径
+        self.scan_root: str = ""        # 扫描根（安全校验用）
 
     def current(self) -> CancelToken:
         with self._lock:
@@ -2395,8 +2397,8 @@ def _global_root() -> Path:
             _global_root_cache = rp / '_tg_global'
             return _global_root_cache
     # 1) 如果 scan_root 已设，检测其父目录是否含多个相册子目录
-    if scan_root:
-        root = Path(scan_root)
+    if session.scan_root:
+        root = Path(session.scan_root)
         # 上溯找含 _tg_global 或多个含 _state.json 子目录的祖先
         for ancestor in [root, root.parent, root.parent.parent]:
             if (ancestor / '_tg_global').is_dir():
@@ -3217,12 +3219,12 @@ def _merge_persons(src_id: int, dst_id: int):
         dst['confirmed'] = bool(dst.get('name', ''))
         del persons['persons'][sk]
         _save_persons(persons)
-    with _state_lock:
-        for g in groups:
+    with session.lock:
+        for g in session.groups:
             for p in g:
                 if p.person_id == src_id:
                     p.person_id = dst_id
-        save_state(scan_root, groups)
+        save_state(session.scan_root, session.groups)
     return True
 
 def _rename_person(pid: int, name: str):
@@ -3248,8 +3250,8 @@ _MERGE_SUGGEST_THRESHOLD = 0.50  # 人物对相似度 ≥ 此值才建议合并�
 def _compute_merge_suggestions() -> list:
     """只计算**当前目录出现**的人物对，返回合并建议（避免推荐不在本目录的无关人物）。"""
     import numpy as np
-    with _state_lock:
-        snap = [[p for p in g] for g in groups]
+    with session.lock:
+        snap = [[p for p in g] for g in session.groups]
     # 当前目录出现的 person_id 集合 + 本目录张数
     dir_pids = {}
     for g in snap:
@@ -3524,7 +3526,7 @@ def _photos_view_payload(snap: list, dir_str: str | None = None) -> dict:
               'name': roles_db.get(str(rid), {}).get('name', '')}
              for rid in sorted(rcounts.keys())]
     return {
-        'dir': current_dir if dir_str is None else dir_str,
+        'dir': session.current_dir if dir_str is None else dir_str,
         'view': 'photos',
         'groups': [[p.to_dict() for p in g] for g in snap],
         'persons': persons, 'roles': roles, 'group_total': group_total,
@@ -3532,16 +3534,16 @@ def _photos_view_payload(snap: list, dir_str: str | None = None) -> dict:
     }
 
 def get_photo_by_id(pid: int) -> Photo | None:
-    return photo_dict.get(pid)
+    return session.photo_dict.get(pid)
 
 def rebuild_photo_list():
-    global photo_list, photo_dict
-    photo_list = []
-    photo_dict = {}
-    for g in groups:
+
+    session.photo_list = []
+    session.photo_dict = {}
+    for g in session.groups:
         for p in g:
-            photo_list.append(p)
-            photo_dict[p.id] = p
+            session.photo_list.append(p)
+            session.photo_dict[p.id] = p
 
 class Handler(BaseHTTPRequestHandler):
 
@@ -3672,7 +3674,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def api_log(self, q):
         """前端日志落盘：POST/GET msg=... 存到 _tg_cache/pv_debug.log，GET 无参=读取全部"""
-        logf = _cache_dir(Path(scan_root)) / 'pv_debug.log' if scan_root else None
+        logf = _cache_dir(Path(session.scan_root)) / 'pv_debug.log' if session.scan_root else None
         msg = q.get('msg', [None])[0]
         if msg:
             line = f"[{datetime.now():%H:%M:%S}] {unquote(msg)}\n"
@@ -3697,18 +3699,18 @@ class Handler(BaseHTTPRequestHandler):
         q = parse_qs(urlparse(self.path).query)
         force_albums = q.get('view', [''])[0] == 'albums'
         try:
-            cur_is_root = bool(scan_root) and _is_album_root(Path(scan_root))
+            cur_is_root = bool(session.scan_root) and _is_album_root(Path(session.scan_root))
             roots = _load_roots()
-            scan_is_root = bool(scan_root) and str(Path(scan_root).resolve()) in [str(Path(r).resolve()) for r in roots]
+            scan_is_root = bool(session.scan_root) and str(Path(session.scan_root).resolve()) in [str(Path(r).resolve()) for r in roots]
             # 相册首页：强制返回 / 当前目录是相册根 / 尚未进入具体相册（空 scan_root）
-            if force_albums or cur_is_root or scan_is_root or not scan_root:
+            if force_albums or cur_is_root or scan_is_root or not session.scan_root:
                 # 用户要回相册首页：递增扫描代次，让进行中的相册扫描尽快让路（打断机制）；
                 # 置 gen_pause 使在途照片图片生成请求快速放弃（不占 CPU 生成用户已看不到的图）
                 _scan_gen_bump()
                 _set_gen_pause(True)
                 rlist = list(roots)
-                if (cur_is_root or scan_is_root) and str(Path(scan_root).resolve()) not in rlist:
-                    rlist.append(str(Path(scan_root).resolve()))
+                if (cur_is_root or scan_is_root) and str(Path(session.scan_root).resolve()) not in rlist:
+                    rlist.append(str(Path(session.scan_root).resolve()))
                 # 主页立即响应：有缓存先用缓存（即使过期），过期再后台刷新，
                 # 避免每次回主页都同步全量扫描 35 个相册（os.walk 数千文件）卡住页面。
                 cached = _load_albums()
@@ -3723,7 +3725,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not rlist:
                     # 首次启动：未配置任何相册根目录 → 引导页
                     return self._json({
-                        'view': 'setup', 'dir': current_dir or '',
+                        'view': 'setup', 'dir': session.current_dir or '',
                         'roots': [], 'albums': [], 'persons': [], 'roles': [],
                     })
                 persons_db = _load_persons().get('persons', {})
@@ -3739,15 +3741,15 @@ class Handler(BaseHTTPRequestHandler):
                           'name': roles_db[str(rid)].get('name', '')}
                          for rid in sorted(roles_db.keys(), key=int)]
                 return self._json({
-                    'dir': current_dir, 'view': 'albums',
+                    'dir': session.current_dir, 'view': 'albums',
                     'roots': rlist, 'albums': albums,
                     'persons': persons, 'roles': roles,
                     'pregen_mode': _load_pregen_mode(),
                 })
         except Exception:
             import traceback; traceback.print_exc()
-        with _state_lock:
-            snap = [[p for p in g] for g in groups]
+        with session.lock:
+            snap = [[p for p in g] for g in session.groups]
         payload = _photos_view_payload(snap)
         self._json(payload)
 
@@ -3765,7 +3767,7 @@ class Handler(BaseHTTPRequestHandler):
             pm = _get_pose_landmarker()
             if not lm or not pm:
                 return self._json({'ok': False, 'error': 'models not loaded'})
-            cache = _cache_dir(Path(scan_root)) / f'thumb_{p.id}.jpg' if scan_root else None
+            cache = _cache_dir(Path(session.scan_root)) / f'thumb_{p.id}.jpg' if session.scan_root else None
             if cache and cache.exists():
                 pil = _PIL.open(cache).convert('RGB')
             else:
@@ -3796,8 +3798,8 @@ class Handler(BaseHTTPRequestHandler):
             p = get_photo_by_id(photo_id)
             if p is None: return self._placeholder()
             # 优先用缓存的缩略图（250px，签名校验，秒出）
-            if scan_root:
-                data = _read_cache_bytes(scan_root, p, 250)
+            if session.scan_root:
+                data = _read_cache_bytes(session.scan_root, p, 250)
                 if data:
                     self.send_response(200)
                     self.send_header('Content-Type', 'image/jpeg')
@@ -3838,13 +3840,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self._placeholder()
             # 缩略图(≤500)优先读缓存；预览图(>500)从原文件生成真正高清图
             if size <= 500:
-                data = _read_cache_bytes(scan_root, p, 250)
+                data = _read_cache_bytes(session.scan_root, p, 250)
                 if data:
                     return self._send_jpeg(data)
             path = p.preview
         else:
             # 无 id 时仅允许 scan_root 子树内的路径（防穿越）
-            safe = _safe_path(scan_root, unquote(path_str or ''))
+            safe = _safe_path(session.scan_root, unquote(path_str or ''))
             if (not safe or not safe.exists()):
                 # 相册封面：也允许已配置相册根目录子树内的路径（跨根显示封面）
                 for r in _load_roots():
@@ -3874,7 +3876,7 @@ class Handler(BaseHTTPRequestHandler):
                 _task_detail(f'缩略图 {p.preview.name}（按需解码 250px）')
                 lk.acquire()
                 try:
-                    data = _read_cache_bytes(scan_root, p, 250)
+                    data = _read_cache_bytes(session.scan_root, p, 250)
                     if not data:
                         if _gen_paused():
                             return self._placeholder()
@@ -3882,7 +3884,7 @@ class Handler(BaseHTTPRequestHandler):
                                           cancelled=_gen_paused)
                         if data:
                             try:
-                                _write_cache_bytes(scan_root, p, 250, data)
+                                _write_cache_bytes(session.scan_root, p, 250, data)
                             except Exception:
                                 pass
                 finally:
@@ -3897,8 +3899,8 @@ class Handler(BaseHTTPRequestHandler):
         else:
             # 预览图：HIF→按原分辨率转 JPEG（全量，放大不糊），JPG→原文件。
             # HIF 转换慢，走服务端缓存（签名校验源文件未变即复用）。
-            if photo_id is not None and scan_root and path.suffix.upper() in ('.HIF', '.HEIC'):
-                data = _read_preview_full(Path(scan_root), p)
+            if photo_id is not None and session.scan_root and path.suffix.upper() in ('.HIF', '.HEIC'):
+                data = _read_preview_full(Path(session.scan_root), p)
                 if not data:
                     # 用户已切到主页：不现场做慢速全分辨率转换
                     if _gen_paused():
@@ -3909,14 +3911,14 @@ class Handler(BaseHTTPRequestHandler):
                     _task_detail(f'高清预览 {p.preview.name}（全分辨率解码中…）')
                     lk.acquire()
                     try:
-                        data = _read_preview_full(Path(scan_root), p)
+                        data = _read_preview_full(Path(session.scan_root), p)
                         if not data:
                             if _gen_paused():
                                 return self._placeholder()
                             data = serve_image(path, priority='preview',
                                                cancelled=_gen_paused)
                             if data:
-                                _write_preview_full(Path(scan_root), p, data)
+                                _write_preview_full(Path(session.scan_root), p, data)
                     finally:
                         lk.release()
             else:
@@ -4012,22 +4014,22 @@ class Handler(BaseHTTPRequestHandler):
                 persons = _load_persons()
                 persons['persons'].pop(str(body['id']), None)
                 _save_persons(persons)
-            with _state_lock:
-                for g in groups:
+            with session.lock:
+                for g in session.groups:
                     for p in g:
                         if p.person_id == body['id']:
                             p.person_id = None
-                save_state(scan_root, groups)
+                save_state(session.scan_root, session.groups)
             return self._json({'ok': True})
         # 默认：批量改 person_id
         ids = body.get('ids', [])
         pid = body.get('person_id')
-        with _state_lock:
+        with session.lock:
             for tid in ids:
                 p = get_photo_by_id(int(tid))
                 if p:
                     p.person_id = pid
-            save_state(scan_root, groups)
+            save_state(session.scan_root, session.groups)
         return self._json({'ok': True, 'count': len(ids)})
 
     def api_assign_role(self, body):
@@ -4049,17 +4051,17 @@ class Handler(BaseHTTPRequestHandler):
                 roles = _load_roles()
                 roles['roles'].pop(str(body['id']), None)
                 _save_roles(roles)
-            with _state_lock:
-                for g in groups:
+            with session.lock:
+                for g in session.groups:
                     for p in g:
                         if p.role_id == body['id']:
                             p.role_id = None
-                save_state(scan_root, groups)
+                save_state(session.scan_root, session.groups)
             return self._json({'ok': True})
         # 默认：分配角色
         ids = body.get('ids', [])
         rid = body.get('role_id')
-        with _state_lock:
+        with session.lock:
             for tid in ids:
                 p = get_photo_by_id(int(tid))
                 if p:
@@ -4077,42 +4079,42 @@ class Handler(BaseHTTPRequestHandler):
                                     if len(exs) > 10:
                                         exs[:] = exs[-10:]
                                 _save_roles(roles)
-            save_state(scan_root, groups)
+            save_state(session.scan_root, session.groups)
         return self._json({'ok': True, 'count': len(ids)})
 
     def api_toggle(self, body):
         keep = body.get('keep', False)
         pid = body.get('id')
-        with _state_lock:
+        with session.lock:
             if pid is not None:
                 p = get_photo_by_id(int(pid))
                 if p:
                     p.keep = keep
-                    save_state(scan_root, groups)
+                    save_state(session.scan_root, session.groups)
                     return self._json({'ok': True})
             path = body.get('path')
             if path:
-                for g in groups:
+                for g in session.groups:
                     for p in g:
                         if str(p.preview) == path:
                             p.keep = keep
-                            save_state(scan_root, groups)
+                            save_state(session.scan_root, session.groups)
                             return self._json({'ok': True})
         self._json({'ok': False}, 404)
 
     def api_scan(self, body):
-        global groups, current_dir, scan_root, _global_root_cache
+        global _global_root_cache
         directory = body.get('directory', '')
         if not directory or not Path(directory).is_absolute() or not Path(directory).is_dir():
             return self._json({'ok': False, 'error': '目录不存在或非绝对路径'}, 400)
-        scan_root = str(Path(directory).resolve())
-        current_dir = str(Path(directory).resolve())
+        session.scan_root = str(Path(directory).resolve())
+        session.current_dir = str(Path(directory).resolve())
         _global_root_cache = None  # 重置缓存以适配新根
         # 相册根目录：已配置的根或旧启发式识别为根 → 只建索引（前端用 /api/data 拿 persons/roles）
         root_resolved = str(Path(directory).resolve())
         if root_resolved in [str(Path(r).resolve()) for r in _load_roots()] or _is_album_root(Path(directory)):
-            groups = []
-            self._json({'ok': True, 'dir': current_dir, 'view': 'albums',
+            session.groups = []
+            self._json({'ok': True, 'dir': session.current_dir, 'view': 'albums',
                         'groups': [], 'albums': _build_album_index(Path(directory))})
             return
         # 相册子目录：可打断 + 串行扫描。先递增代次让在途扫描（含评分/缓存线程）失效，
@@ -4123,10 +4125,10 @@ class Handler(BaseHTTPRequestHandler):
         if _scan_gen_stale(my_gen):
             # 已被主页/新相册请求取消：保留已扫磁盘缓存，但不发布半成品数据
             _set_gen_pause(True)  # 用户已切走：在途图片生成也停止
-            return self._json({'ok': True, 'cancelled': True, 'dir': current_dir,
+            return self._json({'ok': True, 'cancelled': True, 'dir': session.current_dir,
                                'view': 'photos', 'groups': []})
-        with _state_lock:
-            groups = result
+        with session.lock:
+            session.groups = result
             rebuild_photo_list()
         _set_gen_pause(False)  # 新相册浏览开始：恢复图片生成请求
         # 后台自动预生成缩略图（可打断）：仅无整理/归档标记的相册默认预热，
@@ -4134,8 +4136,8 @@ class Handler(BaseHTTPRequestHandler):
         # 代次必须在启动线程前固定（my_gen），否则线程调度延迟期间用户已 bump。
         if _should_pregen(directory):
             try:
-                root_s = str(Path(scan_root).resolve())
-                photos_flat = [p for g in groups for p in g]
+                root_s = str(Path(session.scan_root).resolve())
+                photos_flat = [p for g in session.groups for p in g]
                 pregen_gen = my_gen
                 def _bg_pregen():
                     try:
@@ -4147,8 +4149,8 @@ class Handler(BaseHTTPRequestHandler):
                 pass
         # 与 api_data 共用同一份载荷：包含 persons/roles/group_total，
         # 否则从相册首页打开相册后上方分类栏不显示（此前 api_scan 缺这些字段）。
-        with _state_lock:
-            snap = [[p for p in g] for g in groups]
+        with session.lock:
+            snap = [[p for p in g] for g in session.groups]
         payload = _photos_view_payload(snap)
         self._json({'ok': True, **payload})
 
@@ -4162,7 +4164,7 @@ class Handler(BaseHTTPRequestHandler):
         global scoring_busy
         if scoring_busy:
             return self._json({'ok': False, 'error': '任务进行中'})
-        if not groups:
+        if not session.groups:
             return self._json({'ok': False, 'error': '没有照片'})
         # 校验 dims：只保留合法维度，空则默认全开
         raw_dims = body.get('dims') or []
@@ -4179,8 +4181,8 @@ class Handler(BaseHTTPRequestHandler):
         run_persons = 'persons' in tasks
         run_roles = 'roles' in tasks
         scoring_busy = True
-        root_s = str(Path(scan_root).resolve()) if scan_root else ''
-        photos_flat = [p for g in groups for p in g]
+        root_s = str(Path(session.scan_root).resolve()) if session.scan_root else ''
+        photos_flat = [p for g in session.groups for p in g]
         # 代次在主线程固定：用户触发后立即点主页，线程启动前 bump 已发生，
         # 线程内再 take() 会取到新代次导致任务永不失效。
         score_gen = _scan_gen_take()
@@ -4195,16 +4197,16 @@ class Handler(BaseHTTPRequestHandler):
                     pregenerate_cache(root_s, photos_flat, gen=my_gen)
                 if run_score:
                     if _scan_gen_stale(my_gen): _task_end('已取消', tid=tid); return
-                    compute_subbursts(root_s, groups)
+                    compute_subbursts(root_s, session.groups)
                 if run_persons:
                     if _scan_gen_stale(my_gen): _task_end('已取消', tid=tid); return
-                    compute_persons(root_s, groups)          # 批量聚类人物 + 全局质心匹配
+                    compute_persons(root_s, session.groups)          # 批量聚类人物 + 全局质心匹配
                 if run_score:
                     if _scan_gen_stale(my_gen): _task_end('已取消', tid=tid); return
-                    score_groups(root_s, groups, dims=dims)  # 质量评分（闭眼基线用 person_id）
+                    score_groups(root_s, session.groups, dims=dims)  # 质量评分（闭眼基线用 person_id）
                 if run_roles:
                     if _scan_gen_stale(my_gen): _task_end('已取消', tid=tid); return
-                    compute_roles(root_s, groups)
+                    compute_roles(root_s, session.groups)
                 if _scan_gen_stale(my_gen):
                     _task_end('已取消', tid=tid); return
                 _task_end(f'{task_name}完成', tid=tid)
@@ -4230,11 +4232,11 @@ class Handler(BaseHTTPRequestHandler):
                 return [np.asarray(proto, dtype=np.float32)]
         # 从照片重新识别
         embs = []
-        for g in groups:
+        for g in session.groups:
             for p in g:
                 if p.person_id == local_pid:
                     try:
-                        image = _load_score_image(scan_root, p)
+                        image = _load_score_image(session.scan_root, p)
                         if image is None:
                             continue
                         small = _resize_long(image, _FACE_LONG)
@@ -4292,13 +4294,13 @@ class Handler(BaseHTTPRequestHandler):
             for e in embs[1:]:
                 _update_person(global_pid, e)
         # 更新本文件夹所有该人物的照片 person_id
-        with _state_lock:
-            for g in groups:
+        with session.lock:
+            for g in session.groups:
                 for p in g:
                     if p.person_id == local_id:
                         p.person_id = global_pid
                         p.merge_pending = False
-            save_state(scan_root, groups)
+            save_state(session.scan_root, session.groups)
         return self._json({'ok': True, 'local_id': local_id,
                            'global_id': global_pid, 'name': name})
 
@@ -4430,16 +4432,16 @@ class Handler(BaseHTTPRequestHandler):
 
     def api_export(self, body):
         import shutil, datetime as dt
-        kept = [p for g in groups for p in g if p.keep and p.raw]
+        kept = [p for g in session.groups for p in g if p.keep and p.raw]
         if not kept:
             return self._json({'ok': False, 'error': '没有选中的 ARW 文件'})
         # 导出统一增量追加到"最新的挑选_<时间戳>"目录：首次创建，此后复用（不新建新目录）
-        export_dir = _latest_export_dir(Path(current_dir))
+        export_dir = _latest_export_dir(Path(session.current_dir))
         if export_dir is None:
             ts = dt.datetime.now().strftime('%Y%m%d_%H%M%S')
-            export_dir = Path(current_dir) / f'挑选_{ts}'
+            export_dir = Path(session.current_dir) / f'挑选_{ts}'
         # 增量导出：已存在于任意历史"挑选_*"目录（含最新目录）中的 ARW 不再重复导出
-        already_names = _exported_arw_names(Path(current_dir))
+        already_names = _exported_arw_names(Path(session.current_dir))
         new_photos = [p for p in kept if p.raw.name not in already_names]
         confirmed = body.get('confirmed', False)
         if not confirmed:
@@ -4471,7 +4473,7 @@ class Handler(BaseHTTPRequestHandler):
             copied.append(p.raw.name)
         if own:
             _task_end(f'导出完成：{len(copied)} 个', tid=own)
-        save_state(scan_root, groups)
+        save_state(session.scan_root, session.groups)
         prev_count = len(kept) - len(new_photos)
         if prev_count:
             print(f"> 增量导出 {len(copied)} 个新增 ARW 到 {export_dir.name}（跳过 {prev_count} 个此前已导出）")
@@ -4484,28 +4486,28 @@ class Handler(BaseHTTPRequestHandler):
         confirmed = body.get('confirmed', False)
         mode = body.get('mode', 'unselected')
         types = body.get('types', ['JPG', 'HIF', 'ARW'])
-        with _state_lock:
-            del_list, keep_names = compute_delete_list(groups, mode, types)
+        with session.lock:
+            del_list, keep_names = compute_delete_list(session.groups, mode, types)
         if not confirmed:
             return self._json({
-                'ready': True, 'total_previews': sum(len(g) for g in groups),
+                'ready': True, 'total_previews': sum(len(g) for g in session.groups),
                 'to_delete': [str(f) for f in del_list[:200]],
                 'to_delete_count': len(del_list),
                 'kept': keep_names, 'kept_count': len(keep_names),
             })
         own = _task_ensure('删除文件', f'删除文件：{len(del_list)} 个')
         _task_phase('移入回收站', len(del_list), 0)
-        ok, err, _trash, touched = execute_delete(scan_root, del_list)
+        ok, err, _trash, touched = execute_delete(session.scan_root, del_list)
         if own:
             _task_end(f'删除完成：{ok} 个', tid=own)
         if ok > 0:
-            with _state_lock:
-                for g in groups[:]:
+            with session.lock:
+                for g in session.groups[:]:
                     g[:] = [p for p in g if p.preview.exists()]
-                groups[:] = [g for g in groups if g]
+                session.groups[:] = [g for g in session.groups if g]
                 rebuild_photo_list()
-                save_state(scan_root, groups)
-        _cleanup_empty_dirs(scan_root, touched)
+                save_state(session.scan_root, session.groups)
+        _cleanup_empty_dirs(session.scan_root, touched)
         if err: print(f"> 已移入回收站 {ok} 个文件 ({err} 个失败)")
         else: print(f"> 已移入回收站 {ok} 个文件")
         self._json({'done': True, 'deleted': ok, 'errors': err})
@@ -6035,24 +6037,24 @@ load()
 # ═══════════════════════════════════════════════════════════
 
 def main():
-    global groups, current_dir, scan_root
+
     ap = argparse.ArgumentParser(description='连拍照片挑选工具')
     ap.add_argument('directory', nargs='?', default='', help='照片目录（留空则在界面中输入）')
     ap.add_argument('--port', type=int, default=0, help='端口（0=自动）')
     args = ap.parse_args()
 
     if args.directory:
-        scan_root = args.directory
+        session.scan_root = args.directory
         if _is_album_root(Path(args.directory)):
             # 相册根目录：不扫照片，只建索引
-            current_dir = str(Path(args.directory).resolve())
-            groups = []
-            print(f"=> 相册根目录: {current_dir}")
+            session.current_dir = str(Path(args.directory).resolve())
+            session.groups = []
+            print(f"=> 相册根目录: {session.current_dir}")
         else:
-            groups = scan(args.directory)
-            current_dir = str(Path(args.directory).resolve())
+            session.groups = scan(args.directory)
+            session.current_dir = str(Path(args.directory).resolve())
             rebuild_photo_list()
-            if not groups:
+            if not session.groups:
                 print("没有需要处理的照片。")
                 return
 
