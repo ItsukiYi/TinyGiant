@@ -1854,14 +1854,34 @@ def test_api_scan_configured_root_returns_albums(tmp_path, monkeypatch):
         srv.shutdown()
 
 
+def test_cancel_token_and_session():
+    """CancelToken：cancel 后立即感知、可被唤醒；RuntimeSession 统一 held 暂停/令牌。"""
+    tok = P.CancelToken()
+    assert tok.cancelled() is False
+    assert tok.wait(0.01) is False
+    tok.cancel()
+    assert tok.cancelled() is True
+    assert tok.wait(0.01) is True
+    # session paused 标志（结束后恢复）
+    old = P.session.is_paused()
+    try:
+        P.session.set_paused(True)
+        assert P._gen_paused() is True
+        P.session.set_paused(False)
+        assert P._gen_paused() is False
+    finally:
+        P.session.set_paused(old)
+
+
 def test_scan_gen_bump_invalidates_old():
-    """扫描打断机制：递增代次后，旧代次判定为已取消（主页/新扫描让路）。"""
-    gen = P._scan_gen_take()
-    assert not P._scan_gen_stale(gen)
-    new_gen = P._scan_gen_bump()
-    assert new_gen == gen + 1
-    assert P._scan_gen_stale(gen)      # 旧扫描应提前退出
-    assert not P._scan_gen_stale(new_gen)  # 新代次仍有效
+    """取消令牌：renew 后旧令牌判定为已取消（主页/新扫描让路），新令牌仍有效。"""
+    tok = P._scan_gen_take()
+    assert not P._scan_gen_stale(tok)
+    new_tok = P._scan_gen_bump()
+    assert new_tok is not tok
+    assert P._scan_gen_stale(tok)            # 旧扫描应提前退出
+    assert not P._scan_gen_stale(new_tok)    # 新令牌仍有效
+    assert isinstance(tok, P.CancelToken)
 
 
 def test_api_scan_cancelled_does_not_publish(tmp_path, monkeypatch):

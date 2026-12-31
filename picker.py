@@ -1797,16 +1797,64 @@ _mp_lock = threading.Lock()
 # 后台评分进行中标志
 scoring_busy: bool = False
 
-# ── 扫描打断机制 ─────────────────────────────────────
-# 每次发起新扫描或切换到相册首页（主页）时 _scan_gen += 1，当前扫描在各耗时
-# 检查点发现自身代次已过期即提前退出：保留已扫的磁盘缓存/状态，不发布半成品数据，
-# 主页/新请求即可立即响应（扫描期间不持 _state_lock，避免阻塞其他请求）。
-_scan_lock = threading.Lock()
-_scan_gen = 0
-# 扫描串行锁：同一时刻只允许一个 scan() 在跑（ThreadingHTTPServer 下两个 /api/scan
-# 并发会互相重置 Photo._next_id 导致 id 冲突、数据错乱）。
-# 注意：主页请求（api_data albums）只 bump 代次、不拿此锁，始终能立即响应。
-_scan_run_lock = threading.Lock()
+# ── 会话取消令牌（CancelToken）与运行时状态（RuntimeSession）──────
+# 取代此前散落的 _scan_gen(整数代次) / _gen_pause(主页暂停) / _scan_run_lock。
+#  - token：当前相册浏览会话的取消令牌。回主页或发起新扫描时 renew() 会作废旧令牌，
+#    正在扫描/预生成/评分的线程持有旧令牌即能感知取消（scan 的检查点、预生成闸门、
+#    评分阶段切换）。保留已扫磁盘缓存，不发布半成品。
+#  - paused：用户已离开相册（回到主页）→ 交互式图片请求快速返回占位图，
+#    不再生成用户看不到的图；新相册 scan 成功时恢复。
+#  - scan_lock：串行化 scan()（两个 /api/scan 并发会互相重置 Photo._next_id）。
+class CancelToken:
+    """一次相册会话的取消令牌：cancel() 后所有持有该令牌的检查点立即感知。"""
+    __slots__ = ('_event',)
+
+    def __init__(self):
+        self._event = threading.Event()
+
+    def cancel(self) -> None:
+        self._event.set()
+
+    def cancelled(self) -> bool:
+        return self._event.is_set()
+
+    def wait(self, timeout: float) -> bool:
+        """等待被取消（可被 cancel() 立即唤醒）；返回 True 表示已取消。"""
+        return self._event.wait(timeout)
+
+
+class RuntimeSession:
+    """进程级运行时状态（单用户本地工具）：令牌、暂停标志、扫描串行锁。"""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._token = CancelToken()
+        self._paused = False
+        self.scan_lock = threading.Lock()
+
+    def current(self) -> CancelToken:
+        with self._lock:
+            return self._token
+
+    def renew(self) -> CancelToken:
+        """进入新相册 / 回主页：作废旧令牌并返回新令牌。"""
+        with self._lock:
+            self._token.cancel()
+            self._token = CancelToken()
+            return self._token
+
+    def set_paused(self, v: bool) -> None:
+        with self._lock:
+            self._paused = bool(v)
+
+    def is_paused(self) -> bool:
+        with self._lock:
+            return self._paused
+
+
+session = RuntimeSession()
+# 兼容旧名：串行扫描锁别名（= session.scan_lock）
+_scan_run_lock = session.scan_lock
 
 # ── 图片解码闸门（优先级 + 并发控制）────────────────────
 # 目标：右键全屏预览 / 首屏可见缩略图（交互请求）不能被后台批量预生成排队饿死。
@@ -1885,20 +1933,14 @@ def _decode_release(priority: str = 'thumb') -> None:
             _decode_active[p] -= 1
         _decode_cv.notify_all()
 
-# 用户切到主页后置 True：在途的照片缩略图/预览生成请求快速放弃（返回占位图），
-# 不再排队生成用户已经看不到的图；新开相册（scan 成功）时置 False 恢复。
+# 用户切到主页后 paused=True：在途的照片缩略图/预览生成请求快速放弃（返回占位图），
+# 不再排队生成用户已经看不到的图；新开相册（scan 成功）时恢复 False。
 # 仅拦截"照片"请求（photo_id 分支）；主页封面（无 id 路径）不受影响。
-_gen_pause = False
-_gen_pause_lock = threading.Lock()
-
 def _set_gen_pause(v: bool) -> None:
-    global _gen_pause
-    with _gen_pause_lock:
-        _gen_pause = v
+    session.set_paused(v)
 
 def _gen_paused() -> bool:
-    with _gen_pause_lock:
-        return _gen_pause
+    return session.is_paused()
 
 # 单飞去重：同一照片同一尺寸的缩略图只生成一次（交互请求与预生成共享）
 _THUMB_LOCKS: dict = {}
@@ -1913,22 +1955,17 @@ def _thumb_lock(path: Path, size: int = 250) -> threading.Lock:
             _THUMB_LOCKS[key] = lk
         return lk
 
-def _scan_gen_take() -> int:
-    """取当前扫描代次（本次扫描的身份标识）。"""
-    with _scan_lock:
-        return _scan_gen
+def _scan_gen_take() -> CancelToken:
+    """取当前相册会话的取消令牌（本次扫描/预生成/评分共享）。"""
+    return session.current()
 
-def _scan_gen_bump() -> int:
-    """使所有进行中的扫描失效并返回新代次（新扫描/主页请求调用）。"""
-    global _scan_gen
-    with _scan_lock:
-        _scan_gen += 1
-        return _scan_gen
+def _scan_gen_bump() -> CancelToken:
+    """作废旧的取消令牌并返回新令牌（主页/新扫描请求调用）。"""
+    return session.renew()
 
-def _scan_gen_stale(gen: int) -> bool:
-    """该代次的扫描是否已被更新请求（主页/新相册）取消。"""
-    with _scan_lock:
-        return gen != _scan_gen
+def _scan_gen_stale(gen) -> bool:
+    """该令牌是否已被更新请求（主页/新相册）取消。"""
+    return gen.cancelled() if isinstance(gen, CancelToken) else True
 
 # ── 统一任务进度（进度条 / 任务说明 / trace 首行）────────────
 # 所有耗时操作（扫描、缩略图、评分、人物识别、导出、删除）都登记在此，
