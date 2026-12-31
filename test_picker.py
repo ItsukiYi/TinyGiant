@@ -20,6 +20,21 @@ from PIL import Image
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import picker as P  # noqa: E402
 
+# P3 拆包后：picker.py 是核心 + 门面；state/storage/imaging/config 为子模块。
+# _setattr 在 patch P 的同时同步 patch 拥有该属性的子模块（模块内部互相调用
+# 访问的是子模块命名空间，不能只 patch 门面）。
+_P_SUBMODULES = (P.config, P.state, P.storage, P.imaging)
+
+def _setattr(monkeypatch, obj, name, value, **kw):
+    monkeypatch.setattr(obj, name, value, **kw)
+    if obj is P:
+        for mod in _P_SUBMODULES:
+            if hasattr(mod, name):
+                try:
+                    monkeypatch.setattr(mod, name, value, **kw)
+                except Exception:
+                    pass
+
 
 # ── fixture：构造带 EXIF DateTime 的合法 JPEG ─────────────────
 def _make_jpg(path, dt_str):
@@ -69,7 +84,7 @@ def test_dates_cache_skips_exif_reparse(tmp_path, monkeypatch):
     def counting(path):
         calls['n'] += 1
         return orig(path)
-    monkeypatch.setattr(P, '_get_dt', counting)
+    _setattr(monkeypatch, P, '_get_dt', counting)
     P.scan(str(tmp_path), start_workers=False)
     first = calls['n']
     assert first >= 2  # 首扫无缓存，逐张解析
@@ -428,7 +443,7 @@ def test_serve_image_jpg_returns_original(tmp_path):
 
 def test_make_thumb_hif_without_ffmpeg(tmp_path, monkeypatch):
     """无 ffmpeg 时 HEIF 缩略图回退 pillow；若也解不了则返回 None（不崩溃）。"""
-    monkeypatch.setattr(P, '_find_ffmpeg', lambda: None)
+    _setattr(monkeypatch, P, '_find_ffmpeg', lambda: None)
     hif = tmp_path / 'a.HIF'
     hif.write_bytes(b'not-a-real-heif-file')
     assert P.make_thumb(hif, 250) is None
@@ -493,7 +508,7 @@ def test_score_group_best_is_100(tmp_path, monkeypatch):
     laps = [10, 20, 30, 40]
     raws = [{'lap': l, 'exp': 0.8, 'contrast': 0.8, 'face': 0.5, 'tags': []} for l in laps]
     it = iter(raws)
-    monkeypatch.setattr(P, '_score_photo', lambda root, photo, **kw: next(it))
+    _setattr(monkeypatch, P, '_score_photo', lambda root, photo, **kw: next(it))
     photos = [P.Photo(tmp_path / f'p{i}.jpg') for i in range(4)]
     P.score_groups(None, [photos])
     scores = [p.score for p in photos]
@@ -529,7 +544,7 @@ def test_star_selection_picks_best_not_first(tmp_path, monkeypatch):
         {'lap': 40, 'exp': 0.8, 'contrast': 0.8, 'face': 0.5, 'tags': []},
     ]
     it = iter(raws)
-    monkeypatch.setattr(P, '_score_photo', lambda root, photo, **kw: next(it))
+    _setattr(monkeypatch, P, '_score_photo', lambda root, photo, **kw: next(it))
     photos = [P.Photo(tmp_path / f'p{i}.jpg') for i in range(4)]
     P.score_groups(None, [photos])
     assert photos[3].star is True
@@ -607,7 +622,7 @@ def test_near_identical_flat(tmp_path, monkeypatch):
             {'lap': 99.0,  'exp': 0.795, 'contrast': 0.80, 'face': 0.50, 'tags': []},
             {'lap': 100.5, 'exp': 0.80,  'contrast': 0.80, 'face': 0.50, 'tags': []}]
     it = iter(raws)
-    monkeypatch.setattr(P, '_score_photo', lambda root, photo, **kw: next(it))
+    _setattr(monkeypatch, P, '_score_photo', lambda root, photo, **kw: next(it))
     photos = [P.Photo(tmp_path / f'p{i}.jpg') for i in range(4)]
     P.score_groups(None, [photos])
     assert all(p.score == 50 for p in photos)
@@ -629,7 +644,7 @@ def test_compute_subbursts_boundary(tmp_path, monkeypatch):
     a, b = _gray96(0), _gray96(1)
     sigs = [a, a, a, b, b, b]
     it = iter(sigs)
-    monkeypatch.setattr(P, '_frame_sig', lambda root, photo, **kw: next(it))
+    _setattr(monkeypatch, P, '_frame_sig', lambda root, photo, **kw: next(it))
     photos = [P.Photo(tmp_path / f'p{i}.jpg') for i in range(6)]
     P.compute_subbursts(None, [photos])
     assert [p.burst for p in photos] == [0, 0, 0, 1, 1, 1]
@@ -640,7 +655,7 @@ def test_compute_subbursts_near_identical_no_split(tmp_path, monkeypatch):
     sigs = [a] + [(a.astype(int) + np.random.randint(-2, 3, a.shape)).clip(0, 255).astype(np.uint8)
                   for _ in range(5)]
     it = iter(sigs)
-    monkeypatch.setattr(P, '_frame_sig', lambda root, photo, **kw: next(it))
+    _setattr(monkeypatch, P, '_frame_sig', lambda root, photo, **kw: next(it))
     photos = [P.Photo(tmp_path / f'p{i}.jpg') for i in range(6)]
     P.compute_subbursts(None, [photos])
     assert all(p.burst == 0 for p in photos)
@@ -665,7 +680,7 @@ def test_score_per_subburst_best_each_100(tmp_path, monkeypatch):
             {'lap': 10, 'exp': 0.8, 'contrast': 0.8, 'face': 0.5, 'tags': []},
             {'lap': 40, 'exp': 0.8, 'contrast': 0.8, 'face': 0.5, 'tags': []}]
     it = iter(raws)
-    monkeypatch.setattr(P, '_score_photo', lambda root, photo, **kw: next(it))
+    _setattr(monkeypatch, P, '_score_photo', lambda root, photo, **kw: next(it))
     photos = [P.Photo(tmp_path / f'p{i}.jpg') for i in range(4)]
     photos[0].burst = 0; photos[1].burst = 0
     photos[2].burst = 1; photos[3].burst = 1
@@ -866,7 +881,7 @@ def test_role_auto_classify(tmp_path, monkeypatch):
     groups = [[p1]]
     monkeypatch.setattr(P.session, 'scan_root', str(d))
     # save_state 需要目录可写
-    monkeypatch.setattr(P, 'save_state', lambda r, g: None)
+    _setattr(monkeypatch, P, 'save_state', lambda r, g: None)
     P.compute_roles(str(d), groups)
     assert p1.role_id == 1
 
@@ -1002,15 +1017,15 @@ def test_migrate_persons_v4(tmp_path, monkeypatch):
     """v3 → v4：单质心升级为多示例 embeddings=[prototype]（模型标记一致时不重建）。"""
     fake = tmp_path / 'v4'; fake.mkdir()
     monkeypatch.setattr(Path, 'home', lambda: fake)
-    monkeypatch.setattr(P, '_global_root_cache', None)   # 强制重算全局根到 fake
-    monkeypatch.setattr(P, '_roots_path', lambda: fake / 'roots.json')  # 无配置根 → 回退 home
+    _setattr(monkeypatch, P, '_global_root_cache', None)   # 强制重算全局根到 fake
+    _setattr(monkeypatch, P, '_roots_path', lambda: fake / 'roots.json')  # 无配置根 → 回退 home
     monkeypatch.setattr(P.session, 'scan_root', '')
-    monkeypatch.setattr(P, '_global_root_cache', None)
-    monkeypatch.setattr(P, '_RECOG_MODEL', 'test-model')
+    _setattr(monkeypatch, P, '_global_root_cache', None)
+    _setattr(monkeypatch, P, '_RECOG_MODEL', 'test-model')
     P._save_persons({'version': 3, 'persons': {
         '1': {'name': '花崎', 'confirmed': True, 'prototype': [0.1, 0.2], 'count': 5, 'created_at': 0},
     }, 'next_id': 2})
-    P._PERSONS_MEM = None  # 清内存缓存强制从磁盘重载 → 触发迁移
+    P.storage._PERSONS_MEM = None  # 清内存缓存强制从磁盘重载 → 触发迁移
     db = P._load_persons()
     assert db['version'] == 4
     assert db['persons']['1']['embeddings'] == [[0.1, 0.2]]
@@ -1034,10 +1049,10 @@ def test_persons_model_change_backs_up_and_resets(tmp_path, monkeypatch):
     """识别模型更换：旧库备份 + 重建空库（embedding 空间不兼容）。"""
     fake = tmp_path / 'pm'; fake.mkdir()
     monkeypatch.setattr(Path, 'home', lambda: fake)
-    monkeypatch.setattr(P, '_global_root_cache', None)
-    monkeypatch.setattr(P, '_roots_path', lambda: fake / 'roots.json')
+    _setattr(monkeypatch, P, '_global_root_cache', None)
+    _setattr(monkeypatch, P, '_roots_path', lambda: fake / 'roots.json')
     monkeypatch.setattr(P.session, 'scan_root', '')
-    monkeypatch.setattr(P, '_RECOG_MODEL', 'buffalo_l')
+    _setattr(monkeypatch, P, '_RECOG_MODEL', 'buffalo_l')
     # 写入一个"旧模型"的非空库（手动构造带 model=buffalo_s 的文件）
     p = P._persons_path()
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -1045,7 +1060,7 @@ def test_persons_model_change_backs_up_and_resets(tmp_path, monkeypatch):
                              'persons': {'1': {'name': '旧人', 'confirmed': True,
                                                'prototype': [0.1], 'embeddings': [[0.1]]}},
                              'next_id': 2}), encoding='utf-8')
-    P._PERSONS_MEM = None
+    P.storage._PERSONS_MEM = None
     db = P._load_persons()
     assert db['model'] == 'buffalo_l'
     assert db['persons'] == {}   # 旧 embedding 空间不兼容 → 空库
@@ -1137,7 +1152,7 @@ def test_faces_cache_empty_list_skips_redetect(tmp_path, monkeypatch):
     def counting(*a, **k):
         calls['n'] += 1
         return []
-    monkeypatch.setattr(P, '_detect_faces', counting)
+    _setattr(monkeypatch, P, '_detect_faces', counting)
     p._face_data = []
     P._extract_all_faces(str(d), [p])   # 第一次：检测(空)并缓存空列表
     assert calls['n'] == 1
@@ -1193,7 +1208,7 @@ def test_compute_persons_clusters_folder(tmp_path, monkeypatch):
     p_r = P.Photo(d / 'DSC0004.jpg'); p_r._face_data = [mk(rando)]
     photos.append(p_r)
     groups = [photos]
-    monkeypatch.setattr(P, 'save_state', lambda r, g: None)
+    _setattr(monkeypatch, P, 'save_state', lambda r, g: None)
     stats = P.compute_persons(str(d), groups)
     # 人 A 三张同簇 → 同一 person_id（新建未确认）；路人小簇 → None
     assert photos[0].person_id == photos[1].person_id == photos[2].person_id
@@ -1223,7 +1238,7 @@ def test_compute_persons_auto_merge_confirmed(tmp_path, monkeypatch):
         p = P.Photo(d / f'DSC000{i+1}.jpg'); p._face_data = [mk(e)]
         photos.append(p)
     groups = [photos]
-    monkeypatch.setattr(P, 'save_state', lambda r, g: None)
+    _setattr(monkeypatch, P, 'save_state', lambda r, g: None)
     P.compute_persons(str(d), groups)
     # 归并到全局花崎（person 1），非新建
     assert all(p.person_id == 1 for p in photos)
@@ -1251,7 +1266,7 @@ def test_resolve_person_merges_to_global(tmp_path, monkeypatch):
     handler.groups = P.session.groups; handler.scan_root = str(d)
     handler._state_lock = P.session.lock
     handler._json = lambda data, status=200: data
-    monkeypatch.setattr(P, 'save_state', lambda r, g: None)
+    _setattr(monkeypatch, P, 'save_state', lambda r, g: None)
     # 未确认人物 2 的 prototype 与花崎一致 → 匹配候选
     handler._get_local_person_embeddings = lambda pid: [huagi]
     res = handler.api_resolve_person({'local_id': 2, 'target_id': 1})
@@ -1467,11 +1482,11 @@ def _mk_album_root(tmp_path, name='root'):
 
 
 def test_roots_save_load_roundtrip(tmp_path, monkeypatch):
-    monkeypatch.setattr(P, '_roots_path', lambda: tmp_path / 'roots.json')
+    _setattr(monkeypatch, P, '_roots_path', lambda: tmp_path / 'roots.json')
     P._save_roots(['D:/a', 'E:/b'])
     assert P._load_roots() == ['D:/a', 'E:/b']
     # 缺失文件返回空
-    monkeypatch.setattr(P, '_roots_path', lambda: tmp_path / 'nope.json')
+    _setattr(monkeypatch, P, '_roots_path', lambda: tmp_path / 'nope.json')
     assert P._load_roots() == []
 
 
@@ -1547,27 +1562,27 @@ def test_build_album_index_cover_fallback_after_rename(tmp_path):
 
 def test_archive_roundtrip(tmp_path, monkeypatch):
     """相册状态读写往返 + 内存缓存同步 + 旧格式兼容。"""
-    monkeypatch.setattr(P, '_archived_path', lambda: tmp_path / 'archived.json')
-    P._FOLDER_STATES_MEM = None
+    _setattr(monkeypatch, P, '_archived_path', lambda: tmp_path / 'archived.json')
+    P.storage._FOLDER_STATES_MEM = None
     assert P._load_folder_states() == {}
     P._save_folder_states({str((tmp_path / 'a').resolve()): 'archived',
                            str((tmp_path / 'b').resolve()): 'tidied'})
     assert P._load_folder_states() == {str((tmp_path / 'a').resolve()): 'archived',
                                        str((tmp_path / 'b').resolve()): 'tidied'}
-    P._FOLDER_STATES_MEM = None  # 模拟重启：从磁盘重读
+    P.storage._FOLDER_STATES_MEM = None  # 模拟重启：从磁盘重读
     assert P._load_folder_states() == {str((tmp_path / 'a').resolve()): 'archived',
                                        str((tmp_path / 'b').resolve()): 'tidied'}
     # 兼容旧格式（v1 只有 archived 列表）
     p = tmp_path / 'archived.json'
     p.write_text('{"archived": ["%s"]}' % str((tmp_path / 'c').resolve()).replace('\\', '\\\\'), encoding='utf-8')
-    P._FOLDER_STATES_MEM = None
+    P.storage._FOLDER_STATES_MEM = None
     assert P._load_folder_states() == {str((tmp_path / 'c').resolve()): 'archived'}
 
 
 def test_pregen_mode_default_and_should_pregen(tmp_path, monkeypatch):
     """缩略图预加载：auto 下无标记相册自动、tidied/archived 不自动；on/off 强制覆盖。"""
-    monkeypatch.setattr(P, '_archived_path', lambda: tmp_path / 'archived.json')
-    P._FOLDER_STATES_MEM = None
+    _setattr(monkeypatch, P, '_archived_path', lambda: tmp_path / 'archived.json')
+    P.storage._FOLDER_STATES_MEM = None
     assert P._load_pregen_mode() == 'auto'
     plain = tmp_path / '普通相册'
     tidied = tmp_path / '已整理_tidied'
@@ -1592,7 +1607,7 @@ def test_pregen_mode_default_and_should_pregen(tmp_path, monkeypatch):
 
 def test_api_pregen_toggle(tmp_path, monkeypatch):
     """api_pregen 设置模式并返回。"""
-    monkeypatch.setattr(P, '_archived_path', lambda: tmp_path / 'archived.json')
+    _setattr(monkeypatch, P, '_archived_path', lambda: tmp_path / 'archived.json')
     captured = {}
     h = _fake_handler(captured)
     h.api_pregen({'mode': 'off'})
@@ -1611,11 +1626,11 @@ def test_api_score_tasks_split(tmp_path, monkeypatch):
     monkeypatch.setattr(P.session, 'scan_root', str(d))
     calls = {'pregen': 0, 'subburst': 0, 'persons': 0, 'score': 0, 'roles': 0}
     import threading, time
-    monkeypatch.setattr(P, 'pregenerate_cache', lambda *a, **k: calls.__setitem__('pregen', calls['pregen'] + 1))
-    monkeypatch.setattr(P, 'compute_subbursts', lambda *a, **k: calls.__setitem__('subburst', calls['subburst'] + 1))
-    monkeypatch.setattr(P, 'compute_persons', lambda *a, **k: calls.__setitem__('persons', calls['persons'] + 1))
-    monkeypatch.setattr(P, 'score_groups', lambda *a, **k: calls.__setitem__('score', calls['score'] + 1))
-    monkeypatch.setattr(P, 'compute_roles', lambda *a, **k: calls.__setitem__('roles', calls['roles'] + 1))
+    _setattr(monkeypatch, P, 'pregenerate_cache', lambda *a, **k: calls.__setitem__('pregen', calls['pregen'] + 1))
+    _setattr(monkeypatch, P, 'compute_subbursts', lambda *a, **k: calls.__setitem__('subburst', calls['subburst'] + 1))
+    _setattr(monkeypatch, P, 'compute_persons', lambda *a, **k: calls.__setitem__('persons', calls['persons'] + 1))
+    _setattr(monkeypatch, P, 'score_groups', lambda *a, **k: calls.__setitem__('score', calls['score'] + 1))
+    _setattr(monkeypatch, P, 'compute_roles', lambda *a, **k: calls.__setitem__('roles', calls['roles'] + 1))
     # 只勾"质量评分"：应只跑 cache+subburst+score，不跑 persons/roles
     captured = {}
     _fake_handler(captured).api_score({'dims': ['sharp'], 'tasks': ['cache', 'score']})
@@ -1630,8 +1645,8 @@ def test_api_score_tasks_split(tmp_path, monkeypatch):
 def test_build_album_index_marks_state(tmp_path, monkeypatch):
     """相册索引 state 字段：归档/整理/无 三态。"""
     root = _mk_album_root(tmp_path)
-    monkeypatch.setattr(P, '_archived_path', lambda: tmp_path / 'archived.json')
-    P._FOLDER_STATES_MEM = None
+    _setattr(monkeypatch, P, '_archived_path', lambda: tmp_path / 'archived.json')
+    P.storage._FOLDER_STATES_MEM = None
     P._save_folder_states({str((root / 'album_a').resolve()): 'archived',
                            str((root / 'album_b').resolve()): 'tidied'})
     albums = P._build_album_index(root)
@@ -1643,9 +1658,9 @@ def test_build_album_index_marks_state(tmp_path, monkeypatch):
 def test_api_archive_state_toggle(tmp_path, monkeypatch):
     """api_archive 设置/清除两种状态，自动重命名文件夹，并返回带 state 的相册索引。"""
     root = _mk_album_root(tmp_path)
-    monkeypatch.setattr(P, '_archived_path', lambda: tmp_path / 'archived.json')
-    P._FOLDER_STATES_MEM = None
-    monkeypatch.setattr(P, '_load_roots', lambda: [str(root)])
+    _setattr(monkeypatch, P, '_archived_path', lambda: tmp_path / 'archived.json')
+    P.storage._FOLDER_STATES_MEM = None
+    _setattr(monkeypatch, P, '_load_roots', lambda: [str(root)])
     p = str((root / 'album_a').resolve())
     captured = {}
     h = _fake_handler(captured)
@@ -1673,9 +1688,9 @@ def test_api_archive_state_toggle(tmp_path, monkeypatch):
 def test_api_archive_archived_purges_preview_full(tmp_path, monkeypatch):
     """设为已归档时删除该相册的 preview_full 缓存（thumb 保留）+ 自动改名 _archive。"""
     root = _mk_album_root(tmp_path)
-    monkeypatch.setattr(P, '_archived_path', lambda: tmp_path / 'archived.json')
-    P._FOLDER_STATES_MEM = None
-    monkeypatch.setattr(P, '_load_roots', lambda: [str(root)])
+    _setattr(monkeypatch, P, '_archived_path', lambda: tmp_path / 'archived.json')
+    P.storage._FOLDER_STATES_MEM = None
+    _setattr(monkeypatch, P, '_load_roots', lambda: [str(root)])
     # 制造 preview_full 缓存
     alb = root / 'album_a'
     cache = alb / '_tg_cache'; cache.mkdir(parents=True, exist_ok=True)
@@ -1742,9 +1757,9 @@ def test_migrate_album_paths(tmp_path):
 def test_api_archive_migrates_state(tmp_path, monkeypatch):
     """通过 api_archive 设整理：state 里的 person_id 随重命名迁移，重新打开分类栏有数据。"""
     root = _mk_album_root(tmp_path)
-    monkeypatch.setattr(P, '_archived_path', lambda: tmp_path / 'archived.json')
-    monkeypatch.setattr(P, '_load_roots', lambda: [str(root)])
-    P._FOLDER_STATES_MEM = None
+    _setattr(monkeypatch, P, '_archived_path', lambda: tmp_path / 'archived.json')
+    _setattr(monkeypatch, P, '_load_roots', lambda: [str(root)])
+    P.storage._FOLDER_STATES_MEM = None
     alb = root / 'album_b'
     # album_b 已有 state.json（含 person_id）
     st_path = alb / '_tg_cache' / 'state.json'
@@ -1764,9 +1779,9 @@ def test_api_archive_migrates_state(tmp_path, monkeypatch):
 def test_api_archive_tidied_rejected_on_archived_folder(tmp_path, monkeypatch):
     """已归档（_archive 后缀）的文件夹设整理应被拒绝。"""
     root = _mk_album_root(tmp_path)
-    monkeypatch.setattr(P, '_archived_path', lambda: tmp_path / 'archived.json')
-    P._FOLDER_STATES_MEM = None
-    monkeypatch.setattr(P, '_load_roots', lambda: [str(root)])
+    _setattr(monkeypatch, P, '_archived_path', lambda: tmp_path / 'archived.json')
+    P.storage._FOLDER_STATES_MEM = None
+    _setattr(monkeypatch, P, '_load_roots', lambda: [str(root)])
     # 先把 album_a 改名成 album_a_archive（模拟已归档命名）
     (root / 'album_a').rename(root / 'album_a_archive')
     captured = {}
@@ -1779,7 +1794,7 @@ def test_all_albums_aggregates_roots(tmp_path, monkeypatch):
     r1 = _mk_album_root(tmp_path, 'root1')
     r2 = tmp_path / 'root2'; (r2 / 'sub_x').mkdir(parents=True)
     _make_jpg(r2 / 'sub_x' / 'a.jpg', '2024:02:02 10:00:00')
-    monkeypatch.setattr(P, '_roots_path', lambda: tmp_path / 'roots.json')
+    _setattr(monkeypatch, P, '_roots_path', lambda: tmp_path / 'roots.json')
     P._save_roots([str(r1), str(r2)])
     roots, albums = P._all_albums()
     assert roots == [str(r1), str(r2)]
@@ -1790,12 +1805,12 @@ def test_all_albums_aggregates_roots(tmp_path, monkeypatch):
 
 
 def test_global_root_prefers_first_configured_root(tmp_path, monkeypatch):
-    monkeypatch.setattr(P, '_global_root_cache', None)
+    _setattr(monkeypatch, P, '_global_root_cache', None)
     r1 = _mk_album_root(tmp_path, 'root1')
-    monkeypatch.setattr(P, '_roots_path', lambda: tmp_path / 'roots.json')
+    _setattr(monkeypatch, P, '_roots_path', lambda: tmp_path / 'roots.json')
     P._save_roots([str(r1)])
     assert str(P._global_root()) == str(r1 / '_tg_global')
-    monkeypatch.setattr(P, '_global_root_cache', None)
+    _setattr(monkeypatch, P, '_global_root_cache', None)
 
 
 def test_build_album_index_recursive_nested(tmp_path):
@@ -1825,8 +1840,8 @@ def test_api_scan_configured_root_returns_albums(tmp_path, monkeypatch):
     monkeypatch.setattr(P.session, 'scan_root', '')
     monkeypatch.setattr(P.session, 'current_dir', '')
     monkeypatch.setattr(P.session, 'groups', [])
-    monkeypatch.setattr(P, '_roots_path', lambda: tmp_path / 'roots.json')
-    monkeypatch.setattr(P, '_global_root_cache', None)
+    _setattr(monkeypatch, P, '_roots_path', lambda: tmp_path / 'roots.json')
+    _setattr(monkeypatch, P, '_global_root_cache', None)
     root = tmp_path / 'camera'
     a = root / '20240101_shoot'; a.mkdir(parents=True)
     _make_jpg(a / 'DSC0001.jpg', '2024:01:01 10:00:00')
@@ -1897,7 +1912,7 @@ def test_api_scan_cancelled_does_not_publish(tmp_path, monkeypatch):
     def fake_scan(directory, **kw):
         P._scan_gen_bump()  # 扫描中途用户点了主页
         return [[P.Photo(d / 'DSC0001.jpg')]]
-    monkeypatch.setattr(P, 'scan', fake_scan)
+    _setattr(monkeypatch, P, 'scan', fake_scan)
     captured = {}
     _fake_handler(captured).api_scan({'directory': str(d)})
     assert captured.get('cancelled') is True
@@ -1908,13 +1923,13 @@ def test_api_scan_returns_classification_bars(tmp_path, monkeypatch):
     """重新打开相册（走 /api/scan）也必须返回 persons/roles/group_total，
     否则上方分类栏不显示（回归修复）。"""
     fake = tmp_path / 'g'; fake.mkdir()
-    monkeypatch.setattr(P, '_global_root_cache', None)
-    monkeypatch.setattr(P, '_roots_path', lambda: fake / 'roots.json')
-    monkeypatch.setattr(P, '_archived_path', lambda: fake / 'archived.json')
+    _setattr(monkeypatch, P, '_global_root_cache', None)
+    _setattr(monkeypatch, P, '_roots_path', lambda: fake / 'roots.json')
+    _setattr(monkeypatch, P, '_archived_path', lambda: fake / 'archived.json')
     monkeypatch.setattr(P.session, 'scan_root', '')
     monkeypatch.setattr(P.session, 'current_dir', '')
     monkeypatch.setattr(P.session, 'groups', [])
-    monkeypatch.setattr(P, '_should_pregen', lambda _p: False)  # 不触发后台预生成
+    _setattr(monkeypatch, P, '_should_pregen', lambda _p: False)  # 不触发后台预生成
     d = tmp_path / 'alb_c'; d.mkdir()
     _make_jpg(d / 'DSC0001.jpg', '2024:01:01 10:00:00')
     _make_jpg(d / 'DSC0002.jpg', '2024:01:01 10:00:05')
@@ -1922,12 +1937,12 @@ def test_api_scan_returns_classification_bars(tmp_path, monkeypatch):
     p2 = P.Photo(d / 'DSC0002.jpg'); p2.person_id = 1
     p2.is_group = True; p2.group_pids = [1, 3]
     # 隔离人物库：注册 pid=1（命名）与 pid=3
-    P._PERSONS_MEM = None
+    P.storage._PERSONS_MEM = None
     P._save_persons({'version': 4, 'model': P._RECOG_MODEL, 'persons': {
         '1': {'name': '花崎', 'confirmed': True, 'prototype': None, 'embeddings': []},
         '3': {'name': '同伴', 'confirmed': True, 'prototype': None, 'embeddings': []},
     }, 'next_id': 4})
-    monkeypatch.setattr(P, 'scan', lambda directory, **kw: [[p1, p2]])
+    _setattr(monkeypatch, P, 'scan', lambda directory, **kw: [[p1, p2]])
     captured = {}
     _fake_handler(captured).api_scan({'directory': str(d)})
     assert captured.get('ok') is True
@@ -1944,8 +1959,8 @@ def test_api_scan_returns_classification_bars(tmp_path, monkeypatch):
 def test_photos_view_payload_matches_api_data(tmp_path, monkeypatch):
     """api_scan 与 api_data 使用同一 payload 函数，字段集合一致。"""
     fake = tmp_path / 'g2'; fake.mkdir()
-    monkeypatch.setattr(P, '_global_root_cache', None)
-    monkeypatch.setattr(P, '_roots_path', lambda: fake / 'roots.json')
+    _setattr(monkeypatch, P, '_global_root_cache', None)
+    _setattr(monkeypatch, P, '_roots_path', lambda: fake / 'roots.json')
     monkeypatch.setattr(P.session, 'current_dir', '/x')
     p = P.Photo(tmp_path / 'a.jpg'); p.person_id = 5
     payload = P._photos_view_payload([[p]])
@@ -1959,8 +1974,8 @@ def test_photos_view_payload_matches_api_data(tmp_path, monkeypatch):
 def test_payload_person_count_includes_group_participants(tmp_path, monkeypatch):
     """人物计数口径：主脸 + 合照参与者都计入（与前端“按人筛选含合照”一致）。"""
     fake = tmp_path / 'g3'; fake.mkdir()
-    monkeypatch.setattr(P, '_global_root_cache', None)
-    monkeypatch.setattr(P, '_roots_path', lambda: fake / 'roots.json')
+    _setattr(monkeypatch, P, '_global_root_cache', None)
+    _setattr(monkeypatch, P, '_roots_path', lambda: fake / 'roots.json')
     monkeypatch.setattr(P.session, 'current_dir', '')
     solo = P.Photo(tmp_path / 's.jpg'); solo.person_id = 7
     grp = P.Photo(tmp_path / 'g.jpg'); grp.person_id = 7; grp.is_group = True
@@ -1992,7 +2007,7 @@ def test_api_scan_waits_for_run_lock(tmp_path, monkeypatch):
     monkeypatch.setattr(P.session, 'groups', [])
     monkeypatch.setattr(P.session, 'scan_root', '')
     monkeypatch.setattr(P.session, 'current_dir', '')
-    monkeypatch.setattr(P, 'scan', lambda directory, **kw: [])
+    _setattr(monkeypatch, P, 'scan', lambda directory, **kw: [])
     # 模拟"前一个扫描仍在跑"：占住串行锁
     assert P._scan_run_lock.acquire(timeout=1)
     result = {}
@@ -2017,7 +2032,7 @@ def test_pregenerate_cache_respects_cancel(tmp_path, monkeypatch):
         p = P.Photo(d / ('DSC%04d.jpg' % (i + 1)))
         photos.append(p)
     calls = {'n': 0}
-    monkeypatch.setattr(P, 'make_thumb', lambda path, size: (calls.__setitem__('n', calls['n'] + 1) or b'fakejpeg'))
+    _setattr(monkeypatch, P, 'make_thumb', lambda path, size: (calls.__setitem__('n', calls['n'] + 1) or b'fakejpeg'))
     # 让代次已过期（模拟用户已点主页）→ 生成线程应一张都不处理
     gen = P._scan_gen_bump()
     P._scan_gen_bump()  # 再 bump 一次 → gen 已 stale
@@ -2033,8 +2048,8 @@ def test_api_albums_setup_add_remove_flow(tmp_path, monkeypatch):
     monkeypatch.setattr(P.session, 'scan_root', '')
     monkeypatch.setattr(P.session, 'current_dir', '')
     monkeypatch.setattr(P.session, 'groups', [])
-    monkeypatch.setattr(P, '_roots_path', lambda: tmp_path / 'roots.json')
-    monkeypatch.setattr(P, '_global_root_cache', None)
+    _setattr(monkeypatch, P, '_roots_path', lambda: tmp_path / 'roots.json')
+    _setattr(monkeypatch, P, '_global_root_cache', None)
     root = tmp_path / 'camera'
     a = root / '20240101_shoot'; a.mkdir(parents=True)
     _make_jpg(a / 'DSC0001.jpg', '2024:01:01 10:00:00')
@@ -2073,8 +2088,8 @@ def test_api_albums_setup_add_remove_flow(tmp_path, monkeypatch):
 def test_decode_gate_interactive_not_blocked_by_pregen():
     """交互请求（preview/thumb）不受后台预生成阻塞；高优先级名额有上限。"""
     # 清空并恢复全局闸门状态
-    P._decode_active.update(preview=0, thumb=0, pregen=0)
-    P._decode_waiters.clear()
+    P.imaging._decode_active.update(preview=0, thumb=0, pregen=0)
+    P.imaging._decode_waiters.clear()
     assert P._decode_acquire('pregen') is True
     # 预生成占着名额时，交互请求仍可进入（不被预生成排队）
     assert P._decode_acquire('thumb') is True
@@ -2104,7 +2119,7 @@ def test_pregenerate_cache_nonblocking_cancel(tmp_path, monkeypatch):
     def slow_thumb(path, size, quality=85, priority='thumb', cancelled=None):
         time.sleep(0.25)
         return b'jpegdata'
-    monkeypatch.setattr(P, 'make_thumb', slow_thumb)
+    _setattr(monkeypatch, P, 'make_thumb', slow_thumb)
     gen = P._scan_gen_bump()
     t0 = time.time()
     th = threading.Thread(target=lambda: P.pregenerate_cache(str(d), photos, gen=gen), daemon=True)
@@ -2142,23 +2157,23 @@ def test_task_detail_and_decoder_stats():
 def test_home_returns_stale_album_cache_without_rebuild(tmp_path, monkeypatch):
     """回主页时索引缓存过期也先返回旧缓存（后台刷新），不再同步全量 os.walk 卡住。"""
     fake = tmp_path / 'g_home'; fake.mkdir()
-    monkeypatch.setattr(P, '_global_root_cache', None)
-    monkeypatch.setattr(P, '_roots_path', lambda: fake / 'roots.json')
-    monkeypatch.setattr(P, '_archived_path', lambda: fake / 'archived.json')
+    _setattr(monkeypatch, P, '_global_root_cache', None)
+    _setattr(monkeypatch, P, '_roots_path', lambda: fake / 'roots.json')
+    _setattr(monkeypatch, P, '_archived_path', lambda: fake / 'archived.json')
     monkeypatch.setattr(P.session, 'scan_root', '')
     monkeypatch.setattr(P.session, 'current_dir', '')
     monkeypatch.setattr(P.session, 'groups', [])
     root = tmp_path / 'camera'; root.mkdir()
-    monkeypatch.setattr(P, '_load_roots', lambda: [str(root)])
+    _setattr(monkeypatch, P, '_load_roots', lambda: [str(root)])
     old_albums = [{'name': '旧缓存相册', 'path': str(root / 'a'), 'root': str(root),
                    'photo_count': 10, 'cover_path': '', 'date': '26.1.1', 'persons': [], 'roles': [], 'state': ''}]
-    monkeypatch.setattr(P, '_load_albums', lambda: {'version': 2, 'scanned_at': 0, 'albums': old_albums})
+    _setattr(monkeypatch, P, '_load_albums', lambda: {'version': 2, 'scanned_at': 0, 'albums': old_albums})
     called = {'refresh': 0, 'rebuild': 0}
-    monkeypatch.setattr(P, '_refresh_albums_async', lambda rlist: called.__setitem__('refresh', called['refresh'] + 1))
+    _setattr(monkeypatch, P, '_refresh_albums_async', lambda rlist: called.__setitem__('refresh', called['refresh'] + 1))
     def _boom(rlist):
         called['rebuild'] += 1
         raise AssertionError('不应同步重建')
-    monkeypatch.setattr(P, '_rebuild_albums', _boom)
+    _setattr(monkeypatch, P, '_rebuild_albums', _boom)
 
     class H(P.Handler):
         path = '/api/data?view=albums'

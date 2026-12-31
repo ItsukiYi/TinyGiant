@@ -11,6 +11,36 @@ from datetime import datetime
 from PIL import Image, ImageOps
 import numpy as np
 import pillow_heif
+from pickerlib.imaging import (
+    _DECODE_HI_MAX, _DECODE_LOW_MAX, _DECODE_PREVIEW_RESERVE, _DECODE_RANK, _FFMPEG_CACHE, _FFMPEG_SEARCHED,
+    _PREVIEW_FULL_SIG_V, _THUMB_LOCKS, _THUMB_LOCKS_LOCK, _cache_path, _cleanup_orphan_caches,
+    _cover_cache_path, _decode_acquire, _decode_active, _decode_cv, _decode_release, _decode_seq,
+    _decode_stats, _decode_waiters, _find_ffmpeg, _hif_to_jpeg_bytes, _preview_full_path, _read_cache_bytes,
+    _read_cover_cache, _read_preview_full, _thumb_lock, _write_cache_bytes, _write_cover_cache,
+    _write_preview_full, make_thumb, pregenerate_cache, serve_image,
+)
+from pickerlib.storage import (
+    _CLEANUP_MIN_SIM, _FOLDER_STATES_MEM, _PERSONS_MEM, _PERSONS_VERSION, _PERSON_MAX_EXEMPLARS,
+    _STATE_SUFFIX, _UPDATE_MIN_SIM, _albums_path, _archived_path, _cache_dir, _cosine_sim, _dates_path,
+    _exported_arw_names, _face_from_json, _face_to_json, _faces_path, _global_root, _global_root_cache,
+    _key_to_path, _latest_export_dir, _load_albums, _load_dates, _load_faces, _load_folder_states,
+    _load_persons, _load_pregen_mode, _load_roles, _load_roots, _mark_previously_exported, _match_person,
+    _merge_persons, _migrate_album_paths, _migrate_persons_v3, _migrate_persons_v4, _normalize_keys,
+    _path_hash, _person_exemplars, _person_proto, _person_sim, _persons_lock, _persons_path, _photo_sig,
+    _purge_preview_full, _register_person, _rel_key, _rename_person, _rename_remove_suffix, _rename_role,
+    _rename_with_suffix, _restore_state, _roles_path, _roots_path, _save_albums, _save_dates, _save_faces,
+    _save_folder_states, _save_persons, _save_pregen_mode, _save_roles, _save_roots, _should_pregen,
+    _state_path, _update_person, cleanup_persons, load_state, save_state,
+)
+from pickerlib.state import (
+    CancelToken, RuntimeSession, _TASK, _TASK_LOCK, _gen_paused, _scan_gen_bump, _scan_gen_stale,
+    _scan_gen_take, _scan_run_lock, _set_gen_pause, _task_begin, _task_detail, _task_end, _task_ensure,
+    _task_note, _task_phase, _task_snap, _task_tick, session,
+)
+from pickerlib.config import (
+    _RECOG_MODEL,
+)
+from pickerlib import config, state, storage, imaging
 
 pillow_heif.register_heif_opener()
 
@@ -1015,467 +1045,44 @@ def scan(root: str, max_gap: int = 0, time_gap: int = 0, start_workers: bool = F
 #  图片服务 + 缓存
 # ═══════════════════════════════════════════════════════════
 
-_FFMPEG_CACHE: str | None = None
-_FFMPEG_SEARCHED = False
 
-def _find_ffmpeg() -> str | None:
-    """定位 ffmpeg 可执行文件：PATH → WinGet Gyan → 常见目录 → ~/.tgphoto/ffmpeg.exe。
-    找不到返回 None（调用方回退 pillow-heif CPU 解码）。结果缓存。"""
-    global _FFMPEG_CACHE, _FFMPEG_SEARCHED
-    if _FFMPEG_SEARCHED:
-        return _FFMPEG_CACHE
-    _FFMPEG_SEARCHED = True
-    import shutil, glob as _g
-    try:
-        p = shutil.which('ffmpeg')
-        if p:
-            _FFMPEG_CACHE = p
-            return p
-    except Exception:
-        pass
-    cands = [
-        Path.home() / '.tgphoto' / 'ffmpeg.exe',
-        Path(r'C:\Program Files\ffmpeg\bin\ffmpeg.exe'),
-    ]
-    try:
-        for pat in (r'C:\Users\*\AppData\Local\Microsoft\WinGet\Packages\Gyan.FFmpeg*\ffmpeg-*\bin\ffmpeg.exe',):
-            hits = _g.glob(pat)
-            if hits:
-                cands.insert(0, Path(hits[0]))
-                break
-    except Exception:
-        pass
-    for c in cands:
-        if c.exists():
-            _FFMPEG_CACHE = str(c)
-            return _FFMPEG_CACHE
-    _FFMPEG_CACHE = None
-    return None
 
-def _hif_to_jpeg_bytes(src: Path, size: int = 0, qscale: int = 3,
-                       priority: str = 'thumb', cancelled=None,
-                       scale: tuple | None = None) -> bytes | None:
-    """用 ffmpeg 解码 HEIF/HIF → JPEG bytes（stdout 管道，不经磁盘）。
-    HEVC 解码器比 libheif/pillow-heif 快数倍；固定 -threads 2 让并发解码
-    （多核并行）不吃亏（单张速度几乎不降）。注意：tile-grid 拼贴 HEIF 在
-    ffmpeg 内部用 xstack 复杂滤镜拼图，不能加 -vf scale（简单/复杂滤镜冲突）；
-    scale=(w,h) 用编码器级 -s 缩放（不建滤镜图），由 make_thumb 传缩略图尺寸。
-    qscale 为 ffmpeg quantizer（2-31，越小质量越高；默认 3 高质）。
-    priority: 'preview'（右键全屏，最高优先）/ 'thumb'（可见缩略图）/ 'pregen'（后台预生成）。
-    cancelled: 可调用对象；返回 True 时放弃（等待信号量期间也会被唤醒放弃）。
-    失败返回 None（调用方回退 pillow）。"""
-    ff = _find_ffmpeg()
-    if not ff:
-        return None
-    if cancelled is not None and cancelled():
-        return None
-    _dbg = bool(os.environ.get('TG_DEBUG_DECODE'))
-    import time as _time
-    _t0 = _time.time()
-    if not _decode_acquire(priority, cancelled):
-        return None
-    _t1 = _time.time()
-    cmd = [ff, '-y', '-hide_banner', '-loglevel', 'error', '-threads', '2',
-           '-i', str(src), '-frames:v', '1']
-    if scale:
-        cmd += ['-s', f'{int(scale[0])}x{int(scale[1])}']
-    cmd += ['-q:v', str(qscale), '-f', 'image2pipe', '-vcodec', 'mjpeg', '-']
-    try:
-        _cflags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
-        if priority == 'preview':
-            _cflags |= getattr(subprocess, 'HIGH_PRIORITY_CLASS', 0)
-        elif priority == 'pregen':
-            _cflags |= getattr(subprocess, 'BELOW_NORMAL_PRIORITY_CLASS', 0)
-        r = subprocess.run(cmd, capture_output=True, timeout=120, creationflags=_cflags)
-        if r.returncode == 0 and r.stdout:
-            if _dbg:
-                print(f"[dec] {_time.time():.2f} {priority} {src.name} wait={_t1-_t0:.2f}s "
-                      f"run={_time.time()-_t1:.2f}s size={len(r.stdout)//1024}KB",
-                      file=sys.stderr, flush=True)
-            return r.stdout
-    except Exception as e:
-        print(f"  !! ffmpeg 解码失败 {src.name}: {e}")
-    finally:
-        _decode_release(priority)
-    return None
 
-def make_thumb(path: Path, size: int = THUMB_W, quality: int = 85,
-               priority: str = 'thumb', cancelled=None) -> bytes | None:
-    if path.suffix.upper() in ('.HIF', '.HEIC'):
-        # 优先：ffmpeg 直接解码并缩放输出（-s 编码器级缩放，不建滤镜图→不与 HEIF
-        # tile-grid 的 xstack 冲突），比"4K JPEG → PIL 再缩放"快约 27% 且省内存。
-        # 目标宽高由 HEIF 容器元数据给出（pillow_heif.open_heif 只读头，约 4ms）。
-        try:
-            import pillow_heif as _ph
-            _w, _h = _ph.open_heif(path).size
-        except Exception:
-            _w = _h = 0
-        if _w and _h and 0 < size < max(_w, _h):
-            if _w >= _h:
-                tw = size
-                th = max(2, int(round(_h * size / _w / 2) * 2))
-            else:
-                th = size
-                tw = max(2, int(round(_w * size / _h / 2) * 2))
-            data = _hif_to_jpeg_bytes(path, 0, 5, priority=priority,
-                                      cancelled=cancelled, scale=(tw, th))
-            if data:
-                return data
-        # 兜底：ffmpeg 全分辨率解码 → PIL 缩放，失败回退 pillow 直解。
-        data = _hif_to_jpeg_bytes(path, 0, 5, priority=priority, cancelled=cancelled)
-        if data:
-            try:
-                img = Image.open(io.BytesIO(data))
-                w, h = img.size
-                if w > size:
-                    img = img.resize((size, int(h * size / w)), Image.BILINEAR)
-                buf = io.BytesIO()
-                img.save(buf, 'JPEG', quality=quality)
-                return buf.getvalue()
-            except Exception:
-                pass
-        # 用户已切走/任务已取消：不要再用慢的 pillow 回退去做无用功
-        if cancelled is not None and cancelled():
-            return None
-    try:
-        img = Image.open(path)
-        # 用 draft 快速解码到目标尺寸附近，避免解码全分辨率
-        try:
-            img.draft('RGB', (size, size))
-        except:
-            pass
-        img = ImageOps.exif_transpose(img) or img
-        w, h = img.size
-        if w > size:
-            img = img.resize((size, int(h * size / w)), Image.BILINEAR)
-        buf = io.BytesIO()
-        img.save(buf, 'JPEG', quality=quality)
-        return buf.getvalue()
-    except Exception as e:
-        print(f"  !! 图片处理失败: {path.name} -- {e}")
-        return None
 
-def serve_image(path: Path, priority: str = 'preview', cancelled=None) -> bytes | None:
-    ext = path.suffix.upper()
-    if ext in ('.JPG', '.JPEG'):
-        try:
-            return path.read_bytes()
-        except Exception as e:
-            print(f"  !! 读取失败: {path.name} -- {e}")
-            return None
-    elif ext in ('.HIF', '.HEIC'):
-        # 高清预览：按原分辨率解码（浏览器不原生支持 HEIF，需转 JPEG）。
-        # ffmpeg qscale 2 高质量（q:v 89/92 会被当 quantizer 钳成最差质量→放大马赛克）。
-        # 优先 ffmpeg 转换（快数倍），失败回退 pillow；命中缓存后秒开。
-        data = _hif_to_jpeg_bytes(path, 0, 2, priority=priority, cancelled=cancelled)
-        if data:
-            return data
-        if cancelled is not None and cancelled():
-            return None
-        return make_thumb(path, size=65535, quality=92, priority=priority, cancelled=cancelled)
-    return None
 
-def _cache_dir(root: Path) -> Path:
-    return root / '_tg_cache'
 
 # ── 全分辨率预览缓存（HIF）──────────────────────────────
 # 浏览器不原生支持 HEIF，需转 JPEG 才能预览；全分辨率转换较慢（0.7-1.5s/张）。
 # 用签名 sidecar 校验源文件未变则直接复用，避免每次打开都重新解码。
 # 签名带 v2 前缀：编码质量升级（qscale 修正）后旧缓存自动失效重建。
-_PREVIEW_FULL_SIG_V = 'v2|'
 
-def _preview_full_path(root: Path, photo) -> Path:
-    return _cache_dir(root) / f'preview_full_{_path_hash(photo.preview)}.jpg'
 
-def _path_hash(path: Path) -> str:
-    """按绝对路径哈希，把缓存文件与照片路径绑定（免疫扫描顺序/id 变化导致的错配）。"""
-    import hashlib
-    return hashlib.md5(str(path.resolve()).encode('utf-8')).hexdigest()[:16]
 
-def _read_preview_full(root: Path, photo) -> bytes | None:
-    cf = _preview_full_path(root, photo)
-    if not cf.exists():
-        return None
-    try:
-        sig = _PREVIEW_FULL_SIG_V + _photo_sig(photo.preview)
-    except Exception:
-        return None
-    try:
-        if cf.with_suffix('.sig').read_text().strip() == sig:
-            return cf.read_bytes()
-    except Exception:
-        pass
-    return None
 
-def _write_preview_full(root: Path, photo, data: bytes) -> None:
-    cf = _preview_full_path(root, photo)
-    try:
-        cf.parent.mkdir(parents=True, exist_ok=True)
-        tmp = cf.with_suffix('.jpg.tmp')
-        tmp.write_bytes(data)
-        os.replace(tmp, cf)
-        try:
-            sig = _PREVIEW_FULL_SIG_V + _photo_sig(photo.preview)
-        except Exception:
-            sig = _PREVIEW_FULL_SIG_V
-        ts = cf.with_suffix('.sig.tmp')
-        ts.write_text(sig)
-        os.replace(ts, cf.with_suffix('.sig'))
-    except Exception:
-        pass
 
 # ── 相册内相对路径键（state / faces / dates 通用）──────────
 # 键用"相册内相对路径（/ 分隔）"而不是绝对路径：文件夹重命名/移动后键仍有效，
 # 不再需要 _migrate_album_paths 去批量改写。读取旧版绝对路径键时自动归一化。
-def _rel_key(root, path) -> str:
-    """返回 path 相对 root 的键（POSIX 风格）；不在 root 下则回退 str(path)。"""
-    try:
-        return Path(path).resolve().relative_to(Path(root).resolve()).as_posix()
-    except Exception:
-        return str(path)
 
-def _key_to_path(root, key):
-    """把相对键（或旧版绝对路径）还原为绝对路径。"""
-    p = Path(str(key).replace('\\', '/'))
-    return p if p.is_absolute() else Path(root) / p
 
-def _normalize_keys(root, mapping: dict) -> dict:
-    """把字典里的旧版绝对路径键归一化为相对路径键（兼容旧文件，不改写磁盘）。"""
-    if not isinstance(mapping, dict):
-        return {}
-    out = {}
-    for k, v in mapping.items():
-        ks = str(k)
-        if Path(ks).is_absolute():
-            try:
-                ks = Path(ks).resolve().relative_to(Path(root).resolve()).as_posix()
-            except Exception:
-                pass
-        out[ks] = v
-    return out
 
 # ── 拍摄时间持久化缓存 ──────────────────────────────────
 # 打开相册时对每张照片读 EXIF 是主要耗时（PIL 约 7ms/张）。
 # 用 dates.json 按 (mtime, size) 缓存解析结果，未变化的文件直接复用，
 # 二次打开同一相册时免解析 EXIF，速度接近瞬时。
-def _dates_path(root: Path) -> Path:
-    return _cache_dir(root) / 'dates.json'
 
-def _load_dates(root: Path) -> dict:
-    try:
-        p = _dates_path(root)
-        if p.exists():
-            return _normalize_keys(root, json.loads(p.read_text(encoding='utf-8')))
-    except Exception:
-        pass
-    return {}
 
-def _save_dates(root: Path, dates: dict) -> None:
-    try:
-        p = _dates_path(root)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_suffix('.json.tmp')
-        tmp.write_text(json.dumps(dates, ensure_ascii=False), encoding='utf-8')
-        os.replace(tmp, p)
-    except Exception:
-        pass
 
 # ── 人脸检测结果持久化 ──────────────────────────────────
 # 评分/聚类共用同一批人脸检测；结果按 (mtime, size) 缓存到 faces.json，
 # 二次评分时免重新解码图片 + 免重新跑 InsightFace，直接恢复 _face_data。
-def _faces_path(root: Path) -> Path:
-    return _cache_dir(root) / 'faces.json'
 
-def _load_faces(root: Path) -> dict:
-    """读取人脸检测缓存 {相对路径: {sig, faces}}。模型与当前 _RECOG_MODEL
-    不一致 → 忽略（重新检测）。旧版绝对路径键会自动归一化为相对键。"""
-    try:
-        p = _faces_path(root)
-        if p.exists():
-            d = json.loads(p.read_text(encoding='utf-8'))
-            if isinstance(d, dict) and isinstance(d.get('faces'), dict):
-                if d.get('model') == _RECOG_MODEL:
-                    return _normalize_keys(root, d['faces'])
-    except Exception:
-        pass
-    return {}
 
-def _save_faces(root: Path, faces: dict) -> None:
-    try:
-        p = _faces_path(root)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_suffix('.json.tmp')
-        tmp.write_text(json.dumps({'version': 2, 'model': _RECOG_MODEL, 'faces': faces},
-                                  ensure_ascii=False), encoding='utf-8')
-        os.replace(tmp, p)
-    except Exception:
-        pass
 
-def _photo_sig(path: Path) -> str:
-    """源文件签名：纳秒级 mtime + size。用于缓存/解析结果与源文件绑定，
-    秒级 mtime 在同秒写入、大小相近的照片（连拍）之间会碰撞导致缓存错配。"""
-    try:
-        st = path.stat()
-        return f'{st.st_mtime_ns}|{st.st_size}'
-    except OSError:
-        return ''
 
-def _face_to_json(f) -> dict:
-    lm = f.get('lm') or []
-    emb = f.get('embedding')
-    return {
-        'box': [float(v) for v in (f.get('box') or (0, 0, 0, 0))],
-        'lm': [[float(x), float(y)] for x, y in lm] if lm else [],
-        'ear': float(f['ear']) if f.get('ear') is not None else 0.25,
-        'area': float(f.get('area', 0.0)),
-        'blink_l': float(f['blink_l']) if f.get('blink_l') is not None else 0.25,
-        'blink_r': float(f['blink_r']) if f.get('blink_r') is not None else 0.25,
-        # embedding 可能是 numpy 数组：不能 `or []`（真值歧义），显式判 None
-        'embedding': [float(v) for v in (emb if emb is not None else [])],
-        'det_score': float(f.get('det_score', 0.5)),
-    }
 
-def _face_from_json(d) -> dict:
-    return {
-        'box': tuple(d.get('box', (0, 0, 0, 0))),
-        'lm': [tuple(pt) for pt in (d.get('lm') or [])],
-        'ear': d.get('ear', 0.25),
-        'area': d.get('area', 0.0),
-        'blink': None,
-        'blink_l': d.get('blink_l'),
-        'blink_r': d.get('blink_r'),
-        'embedding': d.get('embedding'),
-        'det_score': d.get('det_score', 0.5),
-    }
 
-def _cache_path(root: Path, photo: Photo, size: int) -> Path:
-    # 按照片绝对路径哈希命名（与路径绑定，免疫扫描顺序/id 变化导致的缓存错配）
-    name = f'thumb_{_path_hash(photo.preview)}.jpg' if size <= 500 else f'preview_{_path_hash(photo.preview)}.jpg'
-    return _cache_dir(root) / name
 
-def pregenerate_cache(root: str, photos: list, gen: int | None = None):
-    """批量生成缩略图缓存（250px，浏览用）。1600 预览缓存仅在评分时按需生成
-    （_load_score_image 内懒生成），避免为新相册的 HIF 白生成无用的 1600 缓存。
-
-    并发与打断（交互优先）：
-    - 后台预生成只拿低优先级解码名额（_decode_acquire('pregen')），用户右键预览/
-      可见缩略图（高优先级）一来就自动让路，不再把预览请求堵在队列里。
-    - 取消（gen 过期或 _gen_paused）时 **不等待**正在执行的子任务：未提交的 future
-      取消、线程池 shutdown(wait=False) 立即返回，任务条立刻结束；正在跑的
-      ffmpeg 子进程 ≤0.7s 自然收尾（gen_one 内部也会检查取消）。
-    - 同一照片同一尺寸做单飞去重（_thumb_lock），与浏览器按需 /thumb 不重复解码。
-    周期性把"当前在做什么/并发多少/速度多少"写入任务 trace，进度条下方可见。
-    """
-    import time as _t
-    from concurrent.futures import ThreadPoolExecutor, wait
-    root_p = Path(root).resolve()
-    cache = _cache_dir(root_p)
-    cache.mkdir(exist_ok=True)
-    t0 = _t.time()
-    own = _task_ensure('生成缩略图', f'生成缩略图：{root_p.name}（{len(photos)} 张）')
-    _task_phase('预生成缩略图（交互优先，可让路）', len(photos), 0)
-    _task_detail('后台预生成中…有预览/可见缩略图请求时自动让路')
-
-    def cancelled():
-        return ((gen is not None and _scan_gen_stale(gen))
-                or _gen_paused())
-
-    # 先统计缓存命中情况，让用户知道"为什么快/为什么慢"
-    hit = 0
-    for p in photos:
-        try:
-            if _read_cache_bytes(root_p, p, 250) is not None:
-                hit += 1
-        except Exception:
-            pass
-    need = len(photos) - hit
-    _task_note(f'缓存命中 {hit}/{len(photos)}，需生成 {need} 张')
-
-    def gen_one(p) -> int:
-        if cancelled():
-            return 0
-        lk = _thumb_lock(p.preview, 250)
-        # 交互请求正在生成同一张 → 不重复做，直接跳过（它在写缓存）
-        if not lk.acquire(blocking=False):
-            return 0
-        try:
-            if cancelled():
-                return 0
-            if _read_cache_bytes(root_p, p, 250) is not None:
-                return 0
-            d = make_thumb(p.preview, 250, 85, priority='pregen', cancelled=cancelled)
-            if d:
-                _write_cache_bytes(root_p, p, 250, d)
-                return 1
-            return 0
-        finally:
-            lk.release()
-
-    count = 0
-    done = 0
-    n = len(photos)
-    workers = 4          # 实际同时解码受 _decode_acquire('pregen') 限制（_DECODE_LOW_MAX）
-    ex = ThreadPoolExecutor(max_workers=workers)
-    pending = set()
-    it = iter(photos)
-
-    def fill() -> None:
-        while len(pending) < 16:
-            try:
-                p = next(it)
-            except StopIteration:
-                return
-            pending.add(ex.submit(gen_one, p))
-
-    cancelled_flag = False
-    try:
-        fill()
-        last_note = t0
-        while pending:
-            if cancelled():
-                cancelled_flag = True
-                break
-            finished, pending = wait(pending, timeout=0.25)
-            for f in finished:
-                done += 1
-                try:
-                    count += (f.result() or 0)
-                except Exception:
-                    pass
-            _task_tick(done)
-            fill()
-            now = _t.time()
-            if now - last_note >= 1.5:
-                last_note = now
-                el = now - t0
-                dec = _decode_stats()
-                speed = count / el if el > 0.5 else 0
-                _task_note(
-                    f'{done}/{n} 新增{count} {speed:.2f}张/s · '
-                    f'执行中 预览{dec["preview"]} 缩略图{dec["thumb"]} 预生成{dec["pregen"]} '
-                    f'等待{dec["waiting"]}')
-                _task_detail('后台预生成中（高优先级请求到来时自动让路）')
-    finally:
-        if cancelled_flag:
-            for f in pending:
-                f.cancel()
-            # 不等待正在执行的子任务（≤0.7s 自然收尾），任务条立刻结束
-            try:
-                ex.shutdown(wait=False, cancel_futures=True)
-            except TypeError:  # Python < 3.9
-                ex.shutdown(wait=False)
-        else:
-            ex.shutdown(wait=True)
-    el = _t.time() - t0
-    if cancelled_flag:
-        print(f"  > 缓存生成已打断（新增 {count} 个）")
-        if own:
-            _task_end(f'缩略图已取消：新增 {count} 个（{el:.1f}s）', tid=own)
-        return
-    if count: print(f"  生成 {count} 个缓存 ({el:.0f}s)")
-    else: print(f"  缓存已就绪 ({el:.0f}s)")
-    if own:
-        _task_end(f'缩略图完成：新增 {count} 个（{el:.1f}s）', tid=own)
 
 
 
@@ -1498,134 +1105,14 @@ def _safe_path(root: str, p: str) -> Path | None:
     except ValueError:
         return None
 
-def _state_path(root) -> Path:
-    return _cache_dir(Path(str(root)).resolve()) / 'state.json'
-
-def save_state(root, groups) -> None:
-    """把 keep/star/score 落盘到 _tg_cache/state.json（相册内相对路径键，原子写）。
-    相对键使相册文件夹重命名/移动后状态仍然有效（旧版绝对路径键由 load_state 兼容归一化）。"""
-    try:
-        sp = _state_path(root)
-        sp.parent.mkdir(parents=True, exist_ok=True)
-        photos = {}
-        for g in groups:
-            for p in g:
-                photos[_rel_key(root, p.preview)] = {
-                    'keep': p.keep, 'star': p.star,
-                    'score': p.score, 's_sharp': p.score_sharp,
-                    's_exp': p.score_exp, 's_contrast': p.score_contrast,
-                    's_face': p.score_face,
-                    'person_id': p.person_id,
-                    'role_id': p.role_id,
-                    'merge_pending': p.merge_pending,
-                    'is_group': p.is_group,
-                    'group_pids': list(p.group_pids),
-                }
-        data = {'version': 2, 'key': 'relpath', 'photos': photos}
-        tmp = sp.with_suffix('.json.tmp')
-        with open(tmp, 'w', encoding='utf-8') as f:
-            json.dump(data, f, ensure_ascii=False)
-        os.replace(tmp, sp)
-    except Exception as e:
-        print(f"  !! 保存状态失败: {e}")
-
-def load_state(root) -> dict:
-    """读取持久化状态 {相对路径键: {...}}；文件缺失或损坏返回 {}。
-    旧版（绝对路径键）自动归一化为相对路径键（不改写磁盘，下次 save 时迁移）。"""
-    try:
-        sp = _state_path(root)
-        if not sp.exists():
-            return {}
-        with open(sp, 'r', encoding='utf-8') as f:
-            data = json.load(f)
-        return _normalize_keys(root, data.get('photos', {}))
-    except Exception:
-        return {}
-
-def _restore_state(photos, state: dict, root=None) -> None:
-    """用 load_state 的结果还原 Photo 的 keep/star/score。
-    state 的键为相对路径；root 缺省时用照片所在目录推断（兼容直接调用的测试/旧代码）。"""
-    for p in photos:
-        key = _rel_key(root, p.preview) if root is not None else p.preview.name
-        rec = state.get(key)
-        if rec is None and root is not None:
-            rec = state.get(str(p.preview))   # 兼容未归一化的绝对路径键
-        if not rec:
-            continue
-        p.keep = bool(rec.get('keep', False))
-        p.star = bool(rec.get('star', False))
-        try:
-            p.score = float(rec.get('score', 0.0))
-            p.score_sharp = float(rec.get('s_sharp', 0.0))
-            p.score_exp = float(rec.get('s_exp', 0.0))
-            p.score_contrast = float(rec.get('s_contrast', 0.0))
-            p.score_face = float(rec.get('s_face', 0.0))
-            pid = rec.get('person_id')
-            p.person_id = int(pid) if pid is not None else None
-            rid = rec.get('role_id')
-            p.role_id = int(rid) if rid is not None else None
-            p.merge_pending = bool(rec.get('merge_pending', False))
-            p.is_group = bool(rec.get('is_group', False))
-            gp = rec.get('group_pids', [])
-            p.group_pids = [int(x) for x in gp] if isinstance(gp, list) else []
-        except (TypeError, ValueError):
-            pass
-
-def _exported_arw_names(root: Path) -> set:
-    """收集相册内所有"挑选_*"导出目录中已导出的 ARW 文件名（去重）。"""
-    if not root.is_dir():
-        return set()
-    exported = set()
-    try:
-        for d in root.iterdir():
-            if d.is_dir() and d.name.startswith('挑选_'):
-                try:
-                    for f in d.iterdir():
-                        if f.suffix.upper() == '.ARW':
-                            exported.add(f.name)
-                except OSError:
-                    continue
-    except OSError:
-        pass
-    return exported
 
 
-def _latest_export_dir(root: Path) -> Path | None:
-    """返回相册内最新的"挑选_*"导出目录（按名称时间戳排序取最后一个）；不存在返回 None。
-    导出一律增量追加到该目录，避免每次新建目录导致挑选结果分散。"""
-    if not root.is_dir():
-        return None
-    dirs = []
-    try:
-        for d in root.iterdir():
-            if d.is_dir() and d.name.startswith('挑选_'):
-                dirs.append(d)
-    except OSError:
-        return None
-    if not dirs:
-        return None
-    dirs.sort(key=lambda d: d.name)
-    return dirs[-1]
 
 
-def _mark_previously_exported(root: Path, photos: list, state: dict | None = None) -> int:
-    """反向选中：检测相册内"挑选_YYYYMMDD_HHMMSS"导出目录里的 ARW 文件名。
-    若这些 ARW 仍存在于原相册（photo.raw 存在），则对应照片默认标记 keep=True（提醒已导出过）。
-    state 为已加载的持久化状态（{相对路径键: {...}}）：仅当该照片尚无持久化记录（首次发现）时才自动选中，
-    否则尊重用户此前在界面上的手动选择（含取消），不覆盖。
-    返回本次新标记选中的照片数（供调用方决定是否持久化）。"""
-    exported = _exported_arw_names(root)
-    if not exported:
-        return 0
-    count = 0
-    for p in photos:
-        if p.raw and p.raw.name in exported:
-            if state is None or _rel_key(root, p.preview) not in state:
-                p.keep = True
-                count += 1
-    if count:
-        print(f"  > 反向选中 {count} 张历史已导出照片（{len(exported)} 个 ARW 曾在挑选目录中）")
-    return count
+
+
+
+
 
 def compute_delete_list(groups, mode: str, types) -> tuple[list[Path], list[str]]:
     """纯计算：给定模式与类型，返回待删文件列表与保留文件名列表。"""
@@ -1689,96 +1176,11 @@ def _cleanup_empty_dirs(root, dirs) -> None:
         except Exception:
             pass
 
-def _read_cache_bytes(root, photo, size) -> bytes | None:
-    """读缩略图/预览缓存。签名 sidecar（源文件 mtime|size）缺失或不匹配 → 视为无效。
-    防两类问题：源文件被替换后显示旧图；扫描顺序变化导致 id 错位、缓存与照片错配。"""
-    cf = _cache_path(Path(str(root)), photo, size) if root else None
-    if cf and cf.exists():
-        try:
-            sigf = cf.with_suffix('.sig')
-            if not sigf.exists():
-                return None  # 旧格式缓存（无签名）→ 强制重新生成
-            if sigf.read_text().strip() != _photo_sig(photo.preview):
-                return None  # 源文件已变 / id 已错配 → 重新生成
-            return cf.read_bytes()
-        except Exception:
-            return None
-    return None
 
-def _write_cache_bytes(root, photo, size, data: bytes) -> None:
-    """把生成的缩略图原子写入 _tg_cache，并写签名 sidecar（下次请求校验源文件未变）。"""
-    try:
-        cf = _cache_path(Path(str(root)), photo, size)
-        cf.parent.mkdir(parents=True, exist_ok=True)
-        tmp = cf.with_suffix('.jpg.tmp')
-        tmp.write_bytes(data)
-        os.replace(tmp, cf)
-        try:
-            stmp = cf.with_suffix('.sig.tmp')
-            stmp.write_text(_photo_sig(photo.preview))
-            os.replace(stmp, cf.with_suffix('.sig'))
-        except Exception:
-            pass
-    except Exception:
-        pass
 
-def _cover_cache_path(path: Path) -> Path:
-    """封面等无 id 缩略图：按绝对路径哈希缓存到所属相册的 _tg_cache。"""
-    return path.parent / '_tg_cache' / f'cov_{_path_hash(path)}.jpg'
 
-def _read_cover_cache(path: Path) -> bytes | None:
-    try:
-        cf = _cover_cache_path(path)
-        return cf.read_bytes() if cf.exists() else None
-    except Exception:
-        return None
 
-def _write_cover_cache(path: Path, data: bytes) -> None:
-    try:
-        cf = _cover_cache_path(path)
-        cf.parent.mkdir(parents=True, exist_ok=True)
-        tmp = cf.with_suffix('.jpg.tmp')
-        tmp.write_bytes(data)
-        os.replace(tmp, cf)
-    except Exception:
-        pass
 
-def _cleanup_orphan_caches(root: Path, photos: list) -> int:
-    """清理 _tg_cache 中不属于任何当前照片的缩略图/预览缓存（孤儿）。
-    场景：缓存命名升级（id → 路径哈希）后旧缓存残留；或相册增删照片后已删除照片的缓存残留。
-    只删 thumb_/preview_/preview_full_ 前缀的缓存及其 .sig，保留 dates/faces/state 等。
-    返回删除数。幂等：重复调用第二次删除 0 个。"""
-    try:
-        cache = _cache_dir(root)
-        if not cache.is_dir():
-            return 0
-        valid = {_path_hash(p.preview) for p in photos}
-        removed = 0
-        for f in list(cache.iterdir()):
-            n = f.name
-            if not (n.endswith('.jpg') and (n.startswith('thumb_')
-                                            or n.startswith('preview_')
-                                            or n.startswith('preview_full_'))):
-                continue
-            pfx = next((p for p in ('thumb_', 'preview_', 'preview_full_') if n.startswith(p)), None)
-            if pfx is None:
-                continue
-            h = n[len(pfx):-4]
-            if h in valid:
-                continue  # 当前照片的缓存，保留
-            try:
-                f.unlink()
-                s = f.with_suffix('.sig')
-                if s.exists():
-                    s.unlink()
-                removed += 1
-            except OSError:
-                pass
-        if removed:
-            print(f"  > 清理 {removed} 个孤儿缓存（旧命名/已删除照片）")
-        return removed
-    except Exception:
-        return 0
 
 # ═══════════════════════════════════════════════════════════
 #  HTTP 服务器
@@ -1797,268 +1199,43 @@ scoring_busy: bool = False
 #  - paused：用户已离开相册（回到主页）→ 交互式图片请求快速返回占位图，
 #    不再生成用户看不到的图；新相册 scan 成功时恢复。
 #  - scan_lock：串行化 scan()（两个 /api/scan 并发会互相重置 Photo._next_id）。
-class CancelToken:
-    """一次相册会话的取消令牌：cancel() 后所有持有该令牌的检查点立即感知。"""
-    __slots__ = ('_event',)
-
-    def __init__(self):
-        self._event = threading.Event()
-
-    def cancel(self) -> None:
-        self._event.set()
-
-    def cancelled(self) -> bool:
-        return self._event.is_set()
-
-    def wait(self, timeout: float) -> bool:
-        """等待被取消（可被 cancel() 立即唤醒）；返回 True 表示已取消。"""
-        return self._event.wait(timeout)
 
 
-class RuntimeSession:
-    """进程级运行时状态（单用户本地工具）：
-    - 控制面：取消令牌 token、paused 标志、scan_lock（串行扫描）
-    - 数据面：当前照片库会话 groups / photo_list / photo_dict / current_dir / scan_root
-      统一由 self.lock（RLock）守护。原先它们是散落的模块级全局变量。"""
-
-    def __init__(self):
-        self._lock = threading.Lock()
-        self._token = CancelToken()
-        self._paused = False
-        self.scan_lock = threading.Lock()
-        # ── 照片库会话数据（原模块级全局变量）──
-        self.lock = threading.RLock()
-        self.groups: list = []          # list[list[Photo]]
-        self.photo_list: list = []      # 扁平照片列表
-        self.photo_dict: dict = {}      # {photo_id: Photo}
-        self.current_dir: str = ""      # 当前相册路径
-        self.scan_root: str = ""        # 扫描根（安全校验用）
-
-    def current(self) -> CancelToken:
-        with self._lock:
-            return self._token
-
-    def renew(self) -> CancelToken:
-        """进入新相册 / 回主页：作废旧令牌并返回新令牌。"""
-        with self._lock:
-            self._token.cancel()
-            self._token = CancelToken()
-            return self._token
-
-    def set_paused(self, v: bool) -> None:
-        with self._lock:
-            self._paused = bool(v)
-
-    def is_paused(self) -> bool:
-        with self._lock:
-            return self._paused
 
 
-session = RuntimeSession()
 # 兼容旧名：串行扫描锁别名（= session.scan_lock）
-_scan_run_lock = session.scan_lock
 
 # ── 图片解码闸门（优先级 + 并发控制）────────────────────
 # 目标：右键全屏预览 / 首屏可见缩略图（交互请求）不能被后台批量预生成排队饿死。
 #  - 交互请求：/preview（rank 0，优先）与按需 /thumb（rank 1）最多同时 6 个 ffmpeg
 #  - 后台预生成：rank 2，只在没有任何交互请求时才进入，最多同时 4 个
 #  - 交互请求到来时，新预生成任务不再进入；正在跑的（~0.7s/张）让完即止
-_DECODE_HI_MAX = 6
-_DECODE_LOW_MAX = 4
-_DECODE_PREVIEW_RESERVE = 2   # 预览专属名额：即使在缩略图并发满时，右键预览也能立即进入
-_DECODE_RANK = {'preview': 0, 'thumb': 1, 'pregen': 2}
-_decode_cv = threading.Condition()
-_decode_active = {'preview': 0, 'thumb': 0, 'pregen': 0}
-_decode_waiters = []   # [(rank, seq, priority)] 按 rank 排序：预览 > 缩略图 > 预生成
-_decode_seq = 0
 
-def _decode_stats() -> dict:
-    with _decode_cv:
-        return {
-            'preview': _decode_active['preview'], 'thumb': _decode_active['thumb'],
-            'pregen': _decode_active['pregen'],
-            'waiting': len(_decode_waiters),
-            'waiting_hi': sum(1 for r, s, p in _decode_waiters if p != 'pregen'),
-            'hi_max': _DECODE_HI_MAX, 'low_max': _DECODE_LOW_MAX,
-        }
 
-def _decode_acquire(priority: str = 'thumb', cancelled=None) -> bool:
-    """按优先级获取 ffmpeg 解码名额。cancelled=True 时放弃并返回 False（打断机制）。"""
-    global _decode_seq
-    p = priority if priority in _DECODE_RANK else 'thumb'
-    rank = _DECODE_RANK[p]
-    with _decode_cv:
-        _decode_seq += 1
-        me = (rank, _decode_seq, p)
-        _decode_waiters.append(me)
-        _decode_waiters.sort(key=lambda x: (x[0], x[1]))
-        try:
-            while True:
-                if cancelled is not None and cancelled():
-                    return False
-                first = _decode_waiters[0] if _decode_waiters else None
-                hi_total = _decode_active['preview'] + _decode_active['thumb']
-                if p == 'preview':
-                    # 预览（右键全屏）：最高优先，且可用超过缩略图上限的预留名额，
-                    # 这样首屏 6 个缩略图并发解码时，右键预览也能立即进入不排队
-                    if (first == me and _decode_active['preview'] < _DECODE_PREVIEW_RESERVE
-                            and hi_total < _DECODE_HI_MAX + _DECODE_PREVIEW_RESERVE):
-                        _decode_active[p] += 1
-                        _decode_waiters.remove(me)
-                        _decode_cv.notify_all()
-                        return True
-                elif p == 'thumb':
-                    # 可见缩略图：不超过交互总上限（预留给预览的名额不占）
-                    if first == me and hi_total < _DECODE_HI_MAX:
-                        _decode_active[p] += 1
-                        _decode_waiters.remove(me)
-                        _decode_cv.notify_all()
-                        return True
-                else:
-                    # 后台预生成：没有交互请求（执行中或排队中）才放行
-                    if (first == me and hi_total == 0
-                            and _decode_active['pregen'] < _DECODE_LOW_MAX):
-                        _decode_active['pregen'] += 1
-                        _decode_waiters.remove(me)
-                        _decode_cv.notify_all()
-                        return True
-                _decode_cv.wait(0.2)
-        finally:
-            if me in _decode_waiters:
-                _decode_waiters.remove(me)
-                _decode_cv.notify_all()
 
-def _decode_release(priority: str = 'thumb') -> None:
-    p = priority if priority in _DECODE_RANK else 'thumb'
-    with _decode_cv:
-        if _decode_active.get(p, 0) > 0:
-            _decode_active[p] -= 1
-        _decode_cv.notify_all()
 
 # 用户切到主页后 paused=True：在途的照片缩略图/预览生成请求快速放弃（返回占位图），
 # 不再排队生成用户已经看不到的图；新开相册（scan 成功）时恢复 False。
 # 仅拦截"照片"请求（photo_id 分支）；主页封面（无 id 路径）不受影响。
-def _set_gen_pause(v: bool) -> None:
-    session.set_paused(v)
 
-def _gen_paused() -> bool:
-    return session.is_paused()
 
 # 单飞去重：同一照片同一尺寸的缩略图只生成一次（交互请求与预生成共享）
-_THUMB_LOCKS: dict = {}
-_THUMB_LOCKS_LOCK = threading.Lock()
 
-def _thumb_lock(path: Path, size: int = 250) -> threading.Lock:
-    key = (str(path), 250 if size <= 500 else size)
-    with _THUMB_LOCKS_LOCK:
-        lk = _THUMB_LOCKS.get(key)
-        if lk is None:
-            lk = threading.Lock()
-            _THUMB_LOCKS[key] = lk
-        return lk
 
-def _scan_gen_take() -> CancelToken:
-    """取当前相册会话的取消令牌（本次扫描/预生成/评分共享）。"""
-    return session.current()
 
-def _scan_gen_bump() -> CancelToken:
-    """作废旧的取消令牌并返回新令牌（主页/新扫描请求调用）。"""
-    return session.renew()
 
-def _scan_gen_stale(gen) -> bool:
-    """该令牌是否已被更新请求（主页/新相册）取消。"""
-    return gen.cancelled() if isinstance(gen, CancelToken) else True
 
 # ── 统一任务进度（进度条 / 任务说明 / trace 首行）────────────
 # 所有耗时操作（扫描、缩略图、评分、人物识别、导出、删除）都登记在此，
 # 前端轮询 /api/task 显示：任务名 → 当前阶段（任务说明）、进度条、trace 首行。
-_TASK = {'id': 0, 'name': '', 'phase': '', 'cur': 0, 'total': 0,
-         'msg': '', 'trace': [''], 'detail': '', 't0': 0.0, 'done': True, 'err': ''}
-_TASK_LOCK = threading.RLock()
 
-def _task_ensure(name: str, msg: str = '') -> int:
-    """若当前无活跃任务则开一个并返回任务 id（>0）；
-    已有任务（嵌套调用）则返回 0，由上层统一 end，避免任务名被覆盖。"""
-    with _TASK_LOCK:
-        if _TASK['done']:
-            return _task_begin(name, msg)
-        return 0
 
-def _task_begin(name: str, msg: str = '') -> int:
-    """开始一个新任务（同时只有一个前台任务在展示）。"""
-    import time as _t
-    with _TASK_LOCK:
-        _TASK.update(id=_TASK['id'] + 1, name=name, phase='', cur=0, total=0,
-                     msg=msg, trace=[(msg or name)], detail='', t0=_t.time(),
-                     done=False, err='')
-        return _TASK['id']
 
-def _task_detail(msg: str) -> None:
-    """更新"当前正在做什么"的实时说明（进度条下方第二行；不写 trace）。"""
-    with _TASK_LOCK:
-        if _TASK['done']:
-            return
-        _TASK['detail'] = msg
 
-def _task_phase(phase: str, total: int = 0, cur: int = 0) -> None:
-    """切换阶段（即"任务说明"），并重置/设定该阶段总量。"""
-    with _TASK_LOCK:
-        if _TASK['done']:
-            return
-        _TASK['phase'] = phase
-        _TASK['total'] = total
-        _TASK['cur'] = cur
 
-def _task_tick(cur: int | None = None, total: int | None = None) -> None:
-    """推进进度（每处理一项调用；调用频率低，开销可忽略）。"""
-    with _TASK_LOCK:
-        if _TASK['done']:
-            return
-        if total is not None:
-            _TASK['total'] = total
-        if cur is not None:
-            _TASK['cur'] = cur
-        else:
-            _TASK['cur'] += 1
 
-def _task_note(msg: str) -> None:
-    """追加一条 trace（首行在开始时就已固定，这里记录过程/异常）。"""
-    with _TASK_LOCK:
-        tr = _TASK['trace']
-        tr.append(msg)
-        if len(tr) > 20:
-            del tr[1:len(tr) - 19]   # 保留首行 + 最近 19 条
 
-def _task_end(msg: str = '', err: str = '', tid: int | None = None) -> None:
-    """结束任务。tid 非空时只有当前任务 id 匹配才生效，
-    避免旧的已取消后台任务迟到的 end 把新任务（如扫描）误标为完成。"""
-    with _TASK_LOCK:
-        if tid is not None and tid and _TASK['id'] != tid:
-            return
-        _TASK['done'] = True
-        if msg:
-            _TASK['msg'] = msg
-            _TASK['trace'].append(msg)
-            _TASK['detail'] = ''
-        if err:
-            _TASK['err'] = err
-            _TASK['trace'].append('错误: ' + err)
 
-def _task_snap() -> dict:
-    """前端轮询用的快照（含耗时、百分比、trace 首行、实时说明、解码并发统计）。"""
-    import time as _t
-    with _TASK_LOCK:
-        d = dict(_TASK)
-        d['trace'] = list(_TASK['trace'])
-    d['elapsed'] = round(_t.time() - d['t0'], 1) if d['t0'] else 0
-    t = d['total']
-    d['pct'] = (round(100 * d['cur'] / t) if t else 0)
-    d['head'] = d['trace'][0] if d['trace'] else ''
-    try:
-        d['decoder'] = _decode_stats()
-    except Exception:
-        d['decoder'] = {}
-    return d
 
 
 # 缓存的 MediaPipe 模型
@@ -2293,10 +1470,8 @@ def _person_color(pid: int | None) -> str:
 
 
 _onnx_lock = threading.Lock()
-_persons_lock = threading.RLock()  # 可重入：_load_persons 内部也加锁（内存缓存）
 _face_recognizer = None  # onnxruntime.InferenceSession
 
-_RECOG_MODEL = 'buffalo_l'  # 人脸识别模型包（R50，识别力/跨场景稳定性远强于 buffalo_s）
                             # 换模型后 embedding 空间变化，faces/persons 缓存自动失效重建
 _RECOG_THRESHOLD = 0.42   # 匹配下限：≥此值才归类到已有人物（配合 buffalo_l，类内更紧凑）
 _RECOG_CONFIRM = 0.50     # 高置信直认阈值：≥此值不标 merge_pending
@@ -2321,15 +1496,6 @@ def _get_face_recognizer():
                         str(_model), providers=['CPUExecutionProvider'])
     return _face_recognizer
 
-def _cosine_sim(a, b) -> float:
-    """余弦相似度，返回 -1..1。"""
-    import numpy as np
-    na = np.asarray(a, dtype=np.float32); nb = np.asarray(b, dtype=np.float32)
-    na = na.ravel(); nb = nb.ravel()
-    denom = (np.linalg.norm(na) * np.linalg.norm(nb))
-    if denom <= 0:
-        return 0.0
-    return float(np.dot(na, nb) / denom)
 
 def _align_face(image_rgb, lm, size=_ARCFACE_SIZE):
     """用 MediaPipe 5 点(左眼外33/右眼外263/鼻1/嘴61/下巴199)做仿射对齐到 112×112。"""
@@ -2381,344 +1547,32 @@ def _embed_face(session, aligned_rgb) -> 'np.ndarray | None':
         return None
 
 # ── 全局数据库：D:/0_camera/_tg_global/（跨目录，跟照片放一起方便备份）──
-_global_root_cache: Path | None = None
 
-def _global_root() -> Path:
-    """全局库根目录。优先第一个配置的相册根目录/_tg_global；
-    否则从 scan_root 上溯启发式；最后回退 ~/.tgphoto/。"""
-    global _global_root_cache
-    if _global_root_cache is not None:
-        return _global_root_cache
-    # 0) 用户配置的相册根目录（roots.json），优先使用第一个
-    roots = _load_roots()
-    if roots:
-        rp = Path(roots[0])
-        if rp.is_dir():
-            _global_root_cache = rp / '_tg_global'
-            return _global_root_cache
-    # 1) 如果 scan_root 已设，检测其父目录是否含多个相册子目录
-    if session.scan_root:
-        root = Path(session.scan_root)
-        # 上溯找含 _tg_global 或多个含 _state.json 子目录的祖先
-        for ancestor in [root, root.parent, root.parent.parent]:
-            if (ancestor / '_tg_global').is_dir():
-                _global_root_cache = ancestor / '_tg_global'
-                return _global_root_cache
-            # 检测是否是相册根（多个子目录含照片）
-            if ancestor.is_dir():
-                sub_albums = [d for d in ancestor.iterdir()
-                              if d.is_dir() and not d.name.startswith('_')
-                              and ((d / '_tg_cache' / 'state.json').exists() or (d / '_tg_cache').is_dir())]
-                if len(sub_albums) >= 2:
-                    _global_root_cache = ancestor / '_tg_global'
-                    return _global_root_cache
-    # 2) 回退到 ~/.tgphoto/
-    _global_root_cache = Path.home() / '.tgphoto'
-    return _global_root_cache
 
-def _persons_path() -> Path:
-    return _global_root() / 'persons.json'
 
-_PERSONS_MEM: dict | None = None  # 内存缓存：匹配循环不再反复读盘
 
-def _load_persons() -> dict:
-    """加载全局人物库（内存缓存 + 磁盘）。自动迁移旧版本到 v4。
-    识别模型更换（_RECOG_MODEL 变化）时：embedding 空间不兼容，
-    备份旧库后重建空库（保留 model 标记），提示用户重新聚类。"""
-    global _PERSONS_MEM
-    with _persons_lock:
-        if _PERSONS_MEM is not None:
-            return _PERSONS_MEM
-        p = _persons_path()
-        data = None
-        try:
-            if p.exists():
-                data = json.loads(p.read_text(encoding='utf-8'))
-        except Exception:
-            data = None
-        # 迁移：旧位置有但新位置没有
-        if data is None:
-            old = Path.home() / '.tgphoto' / 'persons.json'
-            if old.exists() and not p.exists():
-                try:
-                    data = json.loads(old.read_text(encoding='utf-8'))
-                except Exception:
-                    data = None
-        if data is None or not isinstance(data, dict) or 'persons' not in data:
-            data = {'version': _PERSONS_VERSION, 'model': _RECOG_MODEL, 'persons': {}, 'next_id': 1}
-        ver = int(data.get('version', 1))
-        orig_model = data.get('model')
-        if ver < 3:
-            data = _migrate_persons_v3(data)
-        if int(data.get('version', 1)) < 4:
-            data = _migrate_persons_v4(data)
-        # 迁移函数重建 dict 会丢掉 model 字段，补回（否则误判"换模型"触发重建）
-        if 'model' not in data and orig_model is not None:
-            data['model'] = orig_model
-        # 识别模型不匹配（换模型后 embedding 空间不同，旧向量无法匹配）
-        if data.get('model') != _RECOG_MODEL:
-            had_persons = bool(data.get('persons'))
-            try:
-                backup = p.with_name(f"persons_backup_{data.get('model') or 'old'}_{datetime.now():%Y%m%d_%H%M%S}.json")
-                backup.write_text(json.dumps(data, ensure_ascii=False), encoding='utf-8')
-            except Exception:
-                pass
-            if had_persons:
-                print(f"  >> 识别模型已更换为 {_RECOG_MODEL}（原 {data.get('model')}）："
-                      f"人物库 embedding 不兼容，已备份旧库并重建，请重新聚类/命名")
-            data = {'version': _PERSONS_VERSION, 'model': _RECOG_MODEL, 'persons': {}, 'next_id': 1}
-        _PERSONS_MEM = data
-        return data
 
-def _migrate_persons_v3(data: dict) -> dict:
-    """v1/v2 → v3：把每人的滑动窗口 embeddings 聚成一个归一化质心 prototype；
-    name 非空置 confirmed=True；无 embedding 的删除。"""
-    import numpy as np
-    out = {'version': 3, 'persons': {}, 'next_id': int(data.get('next_id', 1))}
-    for pid, pdata in (data.get('persons') or {}).items():
-        embs = pdata.get('embeddings') or []
-        if not embs:
-            continue  # 无 embedding 的人物删除
-        arr = np.asarray(embs, dtype=np.float32)
-        proto = arr.mean(axis=0)
-        n = np.linalg.norm(proto)
-        if n > 0:
-            proto = (proto / n).astype(np.float32)
-        name = pdata.get('name', '') or ''
-        out['persons'][pid] = {
-            'name': name,
-            'confirmed': bool(name),          # 命名过的视为已确认
-            'prototype': proto.tolist(),
-            'count': len(embs),
-            'created_at': pdata.get('created_at', 0),
-        }
-        # next_id 至少大于所有现有 id
-        try:
-            out['next_id'] = max(out['next_id'], int(pid) + 1)
-        except (TypeError, ValueError):
-            pass
-    return out
 
-def _save_persons(persons: dict) -> None:
-    """原子写入全局人物库（v4，带识别模型标记），并同步内存缓存。"""
-    global _PERSONS_MEM
-    with _persons_lock:
-        data = dict(persons)
-        data['model'] = _RECOG_MODEL
-        _PERSONS_MEM = data
-        p = _persons_path()
-        try:
-            p.parent.mkdir(parents=True, exist_ok=True)
-            tmp = p.with_suffix('.json.tmp')
-            tmp.write_text(json.dumps(data, ensure_ascii=False), encoding='utf-8')
-            os.replace(tmp, p)
-        except Exception:
-            pass
 
-_PERSONS_VERSION = 4
 
-def _migrate_persons_v4(data: dict) -> dict:
-    """v3 → v4：单质心 prototype 升级为多示例 embeddings（首个示例=原质心）。
-    保留 prototype 字段（质心，供快速计算与旧读路径兼容），匹配改用示例最大余弦。"""
-    out = {'version': 4, 'persons': {}, 'next_id': int(data.get('next_id', 1))}
-    for pid, pdata in (data.get('persons') or {}).items():
-        if not isinstance(pdata, dict):
-            continue
-        p = dict(pdata)
-        proto = p.get('prototype')
-        if proto is not None:
-            p.setdefault('embeddings', [proto])
-        out['persons'][pid] = p
-        try:
-            out['next_id'] = max(out['next_id'], int(pid) + 1)
-        except (TypeError, ValueError):
-            pass
-    return out
 
-_PERSON_MAX_EXEMPLARS = 8  # 每人保留的特征示例上限（多示例匹配，抗姿势/光照变化）
 
-def _person_proto(pdata: dict) -> list | None:
-    """取人物的质心向量。无 prototype 时从示例列表推导（兼容 v2/v3 旧数据）。"""
-    proto = pdata.get('prototype')
-    if proto:
-        return proto
-    embs = pdata.get('embeddings') or []
-    if embs:
-        import numpy as np
-        arr = np.asarray(embs, dtype=np.float32)
-        m = arr.mean(axis=0)
-        n = np.linalg.norm(m)
-        if n > 0:
-            return (m / n).astype(np.float32).tolist()
-    return None
 
-def _person_exemplars(pdata: dict) -> list:
-    """取人物的特征示例列表（v4 多示例）；无示例时回退单质心。"""
-    embs = pdata.get('embeddings')
-    if embs:
-        return embs
-    proto = pdata.get('prototype')
-    return [proto] if proto else []
 
-def _person_sim(emb, pdata) -> float:
-    """与该人物库条目的相似度：取所有示例中的最大余弦（对姿势/光照变化更稳健）。"""
-    best = 0.0
-    for ex in _person_exemplars(pdata):
-        s = _cosine_sim(emb, np.asarray(ex, dtype=np.float32))
-        if s > best:
-            best = s
-    return best
 
-def _match_person(emb, threshold=_RECOG_THRESHOLD, include_unconfirmed=False) -> tuple:
-    """匹配全局人物库（示例最大余弦）。返回 (person_id, similarity, n=1/0)。
-    include_unconfirmed=False 只匹配 confirmed（默认，跨库自动归并用）；
-    =True 也匹配未确认人物（用于待确认簇跨文件夹去重）。"""
-    if emb is None:
-        return None, 0.0, 0
-    import numpy as np
-    with _persons_lock:
-        persons = _load_persons()
-    best_id, best_sim = None, 0.0
-    for pid, pdata in persons['persons'].items():
-        if not include_unconfirmed and not pdata.get('confirmed', False):
-            continue  # 未确认人物默认不参与自动匹配
-        sim = _person_sim(emb, pdata)
-        if sim > best_sim:
-            best_sim, best_id = sim, int(pid)
-    if best_id is not None and best_sim >= threshold:
-        return best_id, best_sim, 1
-    return None, 0.0, 0
 
-def _register_person(emb, exemplar_path: str = '', name: str = '', confirmed: bool = False) -> int:
-    """新建人物 v4：存 prototype（质心）+ embeddings（示例列表）。返回 person_id。"""
-    if emb is None:
-        return -1
-    import numpy as np
-    proto = np.asarray(emb, dtype=np.float32)
-    n = np.linalg.norm(proto)
-    if n > 0:
-        proto = proto / n
-    proto_list = proto.astype(np.float32).tolist()
-    with _persons_lock:
-        persons = _load_persons()
-        pid = persons['next_id']
-        persons['persons'][str(pid)] = {
-            'name': name, 'confirmed': confirmed,
-            'prototype': proto_list, 'embeddings': [proto_list], 'count': 1, 'created_at': 0}
-        persons['next_id'] = pid + 1
-        _save_persons(persons)
-        return pid
 
-_UPDATE_MIN_SIM = 0.55  # 新 embedding 与该人物质心相似度低于此值视为 outlier，拒绝更新
 
-def _update_person(pid: int, emb, exemplar_path: str = '') -> bool:
-    """用新 embedding 更新人物（在线均值质心 + 多示例列表）。outlier 拒绝。返回是否更新。"""
-    if emb is None or pid is None or pid < 0:
-        return False
-    import numpy as np
-    e = np.asarray(emb, dtype=np.float32)
-    n = np.linalg.norm(e)
-    if n > 0:
-        e = e / n
-    with _persons_lock:
-        persons = _load_persons()
-        key = str(pid)
-        if key not in persons['persons']:
-            return False
-        pdata = persons['persons'][key]
-        proto = _person_proto(pdata)
-        # 内部一致性：与现有质心足够相似才更新，防污染
-        if proto is not None:
-            if _cosine_sim(e, np.asarray(proto, dtype=np.float32)) < _UPDATE_MIN_SIM:
-                return False
-        cnt = int(pdata.get('count', 1))
-        if proto is None:
-            new_proto = e
-        else:
-            new_proto = (np.asarray(proto, dtype=np.float32) * cnt + e) / (cnt + 1)
-        nn = np.linalg.norm(new_proto)
-        if nn > 0:
-            new_proto = new_proto / nn
-        pdata['prototype'] = new_proto.astype(np.float32).tolist()
-        # 多示例维护：上限 _PERSON_MAX_EXEMPLARS；满时替换与新增最相似的旧示例（保持多样性）
-        e_list = e.astype(np.float32).tolist()
-        embs = pdata.get('embeddings') or []
-        if len(embs) < _PERSON_MAX_EXEMPLARS:
-            embs.append(e_list)
-        else:
-            idx = max(range(len(embs)), key=lambda j: _cosine_sim(e, np.asarray(embs[j], dtype=np.float32)))
-            embs[idx] = e_list
-        pdata['embeddings'] = embs
-        pdata['count'] = cnt + 1
-        _save_persons(persons)
-        return True
 
-_CLEANUP_MIN_SIM = 0.60  # 兼容保留（v3 用质心，不再拆分）
 
-def cleanup_persons() -> dict:
-    """v3 清理：删除 count=0 或 prototype 为空的人物。返回清理报告。"""
-    with _persons_lock:
-        persons = _load_persons()
-        removed = []
-        for pid, pdata in list(persons['persons'].items()):
-            if pdata.get('count', 0) <= 0 or not _person_proto(pdata):
-                del persons['persons'][pid]
-                removed.append(int(pid))
-        if removed:
-            _save_persons(persons)
-    return {'cleaned': len(removed), 'details': [{'person': p} for p in removed]}
 
 # ── 相册索引（_tg_global/albums.json）── 跨目录打通 ──────────────
-def _albums_path() -> Path:
-    return _global_root() / 'albums.json'
 
-def _load_albums() -> dict:
-    p = _albums_path()
-    try:
-        if p.exists():
-            data = json.loads(p.read_text(encoding='utf-8'))
-            if isinstance(data, dict) and 'albums' in data:
-                return data
-    except Exception:
-        pass
-    return {'version': 1, 'albums': []}
 
-def _save_albums(albums: dict) -> None:
-    try:
-        p = _albums_path()
-        p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_suffix('.json.tmp')
-        tmp.write_text(json.dumps(albums, ensure_ascii=False), encoding='utf-8')
-        os.replace(tmp, p)
-    except Exception:
-        pass
 
 # ── 相册根目录配置（~/.tgphoto/roots.json，固定位置，独立于 _global_root）──
-def _roots_path() -> Path:
-    return Path.home() / '.tgphoto' / 'roots.json'
 
-def _load_roots() -> list:
-    try:
-        p = _roots_path()
-        if p.exists():
-            data = json.loads(p.read_text(encoding='utf-8'))
-            if isinstance(data, list):
-                return [r for r in data if isinstance(r, str)]
-            if isinstance(data, dict) and isinstance(data.get('roots'), list):
-                return [r for r in data['roots'] if isinstance(r, str)]
-    except Exception:
-        pass
-    return []
 
-def _save_roots(roots: list) -> None:
-    try:
-        p = _roots_path()
-        p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_suffix('.json.tmp')
-        tmp.write_text(json.dumps(roots, ensure_ascii=False, indent=1), encoding='utf-8')
-        os.replace(tmp, p)
-    except Exception:
-        pass
 
 # ── 相册状态标识（手动设定，跨会话持久）────────────────
 # 两种状态：
@@ -2726,234 +1580,24 @@ def _save_roots(roots: list) -> None:
 #   'archived' = 已归档（终态：只剩精华 ARW + 全部 HIF/HEIC/JPG，不再浏览，
 #                设置时删除 preview_full 缓存释放空间）
 # 状态由用户在主页手动切换，存全局 archived.json（与全局人物库同目录）。
-_FOLDER_STATES_MEM: dict | None = None
 
-def _archived_path() -> Path:
-    return _global_root() / 'archived.json'
 
-def _load_folder_states() -> dict:
-    """返回 {绝对路径: 'archived'|'tidied'}（内存缓存 + 磁盘）。
-    兼容旧格式：v1 只有 archived 列表，v2 增加 tidied 列表。"""
-    global _FOLDER_STATES_MEM
-    if _FOLDER_STATES_MEM is not None:
-        return _FOLDER_STATES_MEM
-    out = {}
-    try:
-        p = _archived_path()
-        if p.exists():
-            d = json.loads(p.read_text(encoding='utf-8'))
-            for x in (d.get('archived') or []):
-                if x:
-                    out[str(Path(x).resolve())] = 'archived'
-            for x in (d.get('tidied') or []):
-                if x:
-                    out[str(Path(x).resolve())] = 'tidied'
-    except Exception:
-        pass
-    _FOLDER_STATES_MEM = out
-    return out
 
-def _save_folder_states(states: dict) -> None:
-    """原子写入相册状态并同步内存缓存。states: {path: 'archived'|'tidied'}"""
-    global _FOLDER_STATES_MEM
-    _FOLDER_STATES_MEM = dict(states)
-    archived = sorted(p for p, s in states.items() if s == 'archived')
-    tidied = sorted(p for p, s in states.items() if s == 'tidied')
-    try:
-        p = _archived_path()
-        p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_suffix('.json.tmp')
-        tmp.write_text(json.dumps({'version': 2, 'archived': archived, 'tidied': tidied,
-                                   'pregen': _load_pregen_mode()},
-                                  ensure_ascii=False), encoding='utf-8')
-        os.replace(tmp, p)
-    except Exception:
-        pass
 
 # ── 缩略图预加载模式（全局开关）────────────────────────
 # 'auto' = 按相册状态：无标记自动预生成；tidied/archived 不预生成
 # 'on'   = 始终自动预生成；'off' = 从不自动预生成
 # 用户可在界面手动切换；存 archived.json 的 pregen 字段。
-def _migrate_album_paths(old: Path, new: Path) -> dict:
-    """相册文件夹重命名后，把 _tg_cache 内的数据从旧路径前缀迁移到新路径前缀。
-    必须迁移（否则 state 失效 → 保留选择/评分/人物归属全部丢失、分类栏消失）：
-      - state.json  photos 键（照片绝对路径）
-      - faces.json  faces 键
-      - dates.json  键
-      - 缩略图/预览/封面缓存文件（按路径哈希命名）
-    返回迁移统计。"""
-    st = {'state': 0, 'faces': 0, 'dates': 0, 'cache': 0}
-    old_s, new_s = str(old), str(new)
-    cache = new / '_tg_cache'
-    if not cache.is_dir():
-        return st
-    old_new_photos = {}
 
-    def _mig(resolve_s: str) -> str:
-        return new_s + resolve_s[len(old_s):] if resolve_s.startswith(old_s) else resolve_s
 
-    def _mig_json(filename: str, container_key: str | None, stat_key: str) -> None:
-        p = cache / filename
-        if not p.exists():
-            return
-        try:
-            d = json.loads(p.read_text(encoding='utf-8'))
-            obj = d if container_key is None else d.get(container_key)
-            if not isinstance(obj, dict):
-                return
-            out, changed = {}, 0
-            for k, v in obj.items():
-                nk = _mig(k)
-                if nk != k:
-                    old_new_photos[k] = nk
-                    changed += 1
-                out[nk] = v
-            if not changed:
-                return
-            if container_key is None:
-                d = out
-            else:
-                d[container_key] = out
-            tmp = p.with_suffix('.json.tmp')
-            tmp.write_text(json.dumps(d, ensure_ascii=False), encoding='utf-8')
-            os.replace(tmp, p)
-            st[stat_key] = changed
-        except Exception:
-            pass
 
-    _mig_json('state.json', 'photos', 'state')
-    _mig_json('faces.json', 'faces', 'faces')
-    _mig_json('dates.json', None, 'dates')
 
-    # 缓存文件按新旧照片路径哈希重命名（thumb/preview/preview_full/封面）
-    seen = set()
-    for old_photo, new_photo in old_new_photos.items():
-        try:
-            h_old = _path_hash(Path(old_photo))
-            h_new = _path_hash(Path(new_photo))
-        except Exception:
-            continue
-        if h_old == h_new or h_old in seen:
-            continue
-        seen.add(h_old)
-        for pfx in ('thumb_', 'preview_', 'preview_full_', 'cov_'):
-            for ext in ('.jpg', '.sig'):
-                a = cache / f'{pfx}{h_old}{ext}'
-                if not a.exists():
-                    continue
-                b = cache / f'{pfx}{h_new}{ext}'
-                try:
-                    if b.exists():
-                        b.unlink()
-                    a.rename(b)
-                    st['cache'] += 1
-                except OSError:
-                    pass
-    if any(st.values()):
-        print(f"  > 文件夹重命名：已迁移 state {st['state']} / faces {st['faces']} / "
-              f"dates {st['dates']} / 缓存 {st['cache']} 项")
-    return st
-
-def _load_pregen_mode() -> str:
-    """当前缩略图预加载模式（'auto'|'on'|'off'），默认 auto。"""
-    try:
-        p = _archived_path()
-        if p.exists():
-            mode = json.loads(p.read_text(encoding='utf-8')).get('pregen')
-            if mode in ('auto', 'on', 'off'):
-                return mode
-    except Exception:
-        pass
-    return 'auto'
-
-def _save_pregen_mode(mode: str) -> None:
-    """保存缩略图预加载模式。"""
-    if mode not in ('auto', 'on', 'off'):
-        return
-    try:
-        p = _archived_path()
-        d = {}
-        if p.exists():
-            d = json.loads(p.read_text(encoding='utf-8'))
-        d['pregen'] = mode
-        p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_suffix('.json.tmp')
-        tmp.write_text(json.dumps(d, ensure_ascii=False), encoding='utf-8')
-        os.replace(tmp, p)
-    except Exception:
-        pass
-
-def _should_pregen(folder_path: str) -> bool:
-    """该相册是否应自动预生成缩略图：全局开关 + 相册状态默认。"""
-    mode = _load_pregen_mode()
-    if mode == 'on':
-        return True
-    if mode == 'off':
-        return False
-    # auto：有整理/归档标记的相册不再自动预加载缩略图
-    state = _load_folder_states().get(str(Path(folder_path).resolve()), '')
-    return state not in ('tidied', 'archived')
-
-def _purge_preview_full(root: Path) -> int:
-    """删除相册 _tg_cache 下的全分辨率预览缓存（preview_full_*.jpg 及 .sig）。
-    归档终态不再需要预览，释放空间。只删 preview_full，保留 thumb/preview 等。
-    返回删除数。"""
-    try:
-        cache = _cache_dir(root)
-        if not cache.is_dir():
-            return 0
-        removed = 0
-        for f in list(cache.glob('preview_full_*.jpg')):
-            try:
-                f.unlink()
-                s = f.with_suffix('.sig')
-                if s.exists():
-                    s.unlink()
-                removed += 1
-            except OSError:
-                pass
-        return removed
-    except Exception:
-        return 0
 
 # ── 相册状态 → 文件夹后缀（重命名标注）────────────────
 # 已归档 → 文件夹名加 _archive（沿用用户已有命名习惯）
 # 已整理 → 文件夹名加 _tidied
-_STATE_SUFFIX = {'archived': '_archive', 'tidied': '_tidied'}
 
-def _rename_with_suffix(path: Path, state: str) -> Path | None:
-    """把文件夹重命名为带状态后缀的名字（幂等：已有后缀则不变）。
-    返回新路径；失败返回 None。"""
-    try:
-        if not path.is_dir():
-            return None
-        suffix = _STATE_SUFFIX.get(state)
-        if not suffix:
-            return None
-        if path.name.endswith(suffix):
-            return path
-        new = path.with_name(path.name + suffix)
-        if new.exists():
-            return None  # 目标已存在，不覆盖
-        path.rename(new)
-        return new
-    except Exception:
-        return None
 
-def _rename_remove_suffix(path: Path) -> Path | None:
-    """移除文件夹名末尾的状态后缀（_archive / _tidied）。
-    返回新路径；无后缀/失败返回原路径或 None。"""
-    try:
-        for suffix in _STATE_SUFFIX.values():
-            if path.name.endswith(suffix):
-                new = path.with_name(path.name[:-len(suffix)])
-                if new.exists():
-                    return None  # 目标已存在
-                path.rename(new)
-                return new
-        return path
-    except Exception:
-        return None
 
 # ── 照片文件夹检测（相册发现）──────────────────────────
 def _count_photos(dirpath: Path) -> int:
@@ -3154,96 +1798,11 @@ def _build_album_index(root: Path) -> list:
     return albums
 
 # ── 全局角色库持久化（~tg_global/roles.json）── coser + 角色双维度 ──
-def _roles_path() -> Path:
-    return _global_root() / 'roles.json'
 
-def _load_roles() -> dict:
-    p = _roles_path()
-    try:
-        if p.exists():
-            data = json.loads(p.read_text(encoding='utf-8'))
-            if isinstance(data, dict) and 'roles' in data:
-                return data
-    except Exception:
-        pass
-    old = Path.home() / '.tgphoto' / 'roles.json'
-    if old.exists() and not p.exists():
-        try:
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_bytes(old.read_bytes())
-            return json.loads(p.read_text(encoding='utf-8'))
-        except Exception:
-            pass
-    return {'version': 2, 'roles': {}, 'next_id': 1}
 
-def _save_roles(roles: dict) -> None:
-    try:
-        path = _roles_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix('.json.tmp')
-        tmp.write_text(json.dumps(roles, ensure_ascii=False), encoding='utf-8')
-        os.replace(tmp, path)
-    except Exception:
-        pass
 
-def _merge_persons(src_id: int, dst_id: int):
-    """合并 src→dst（v4 多示例模型）：dst 质心 = 两质心按 count 加权平均并归一化，
-    示例列表合并（截取上限），删除 src。"""
-    import numpy as np
-    with _persons_lock:
-        persons = _load_persons()
-        sk, dk = str(src_id), str(dst_id)
-        if sk not in persons['persons'] or dk not in persons['persons']:
-            return False
-        src = persons['persons'][sk]
-        dst = persons['persons'][dk]
-        sp = src.get('prototype'); dp = dst.get('prototype')
-        sc, dc = int(src.get('count', 1)), int(dst.get('count', 1))
-        if sp is not None and dp is not None:
-            merged = (np.asarray(sp, dtype=np.float32) * sc +
-                      np.asarray(dp, dtype=np.float32) * dc) / (sc + dc)
-            n = np.linalg.norm(merged)
-            if n > 0:
-                dst['prototype'] = (merged / n).astype(np.float32).tolist()
-        elif sp is not None:
-            dst['prototype'] = sp
-        # 合并多示例（保持上限）
-        sembs = src.get('embeddings') or []
-        if sembs:
-            embs = (dst.get('embeddings') or []) + sembs
-            dst['embeddings'] = embs[:_PERSON_MAX_EXEMPLARS]
-        dst['count'] = sc + dc
-        # 命名优先保留已确认的名字
-        if not dst.get('name') and src.get('name'):
-            dst['name'] = src.get('name', '')
-        dst['confirmed'] = bool(dst.get('name', ''))
-        del persons['persons'][sk]
-        _save_persons(persons)
-    with session.lock:
-        for g in session.groups:
-            for p in g:
-                if p.person_id == src_id:
-                    p.person_id = dst_id
-        save_state(session.scan_root, session.groups)
-    return True
 
-def _rename_person(pid: int, name: str):
-    """重命名人物，并标记 confirmed=True（命名即确认，参与跨库自动匹配）。"""
-    with _persons_lock:
-        persons = _load_persons()
-        key = str(pid)
-        if key in persons['persons']:
-            persons['persons'][key]['name'] = name
-            persons['persons'][key]['confirmed'] = True
-            _save_persons(persons)
 
-def _rename_role(rid: int, name: str):
-    with _persons_lock:
-        roles = _load_roles()
-        key = str(rid)
-        if key in roles['roles']:
-            roles['roles'][key]['name'] = name
-            _save_roles(roles)
 
 _MERGE_SUGGEST_THRESHOLD = 0.50  # 人物对相似度 ≥ 此值才建议合并（保守，避免相似不同人）
 
