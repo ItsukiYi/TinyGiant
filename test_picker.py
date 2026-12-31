@@ -2239,6 +2239,33 @@ def test_legacy_absolute_keys_normalized(tmp_path):
     assert 'DSC0001.jpg' in faces and abs_key not in faces
 
 
+def test_stale_abs_keys_recovered_after_move_rename(tmp_path):
+    """相册被整体移动/改名（外部操作，E:\\旧名 → 本目录新名）后，旧绝对路径键应按
+    路径尾部在当前相册找回真实文件并还原相对键，keep/person_id 不丢。"""
+    d = tmp_path / '26.12.26新名_tidied'
+    (d / '10561226').mkdir(parents=True)
+    _make_jpg(d / '10561226' / 'DSC01062.jpg', '2024:05:01 10:00:00')
+    _make_jpg(d / 'DSC0001.jpg', '2024:05:01 10:00:05')   # 相册根下的平铺照片
+    cache = d / '_tg_cache'; cache.mkdir()
+    stale_a = r'E:\26.12.26旧名_tidied\10561226\DSC01062.jpg'
+    stale_b = r'E:\26.12.26旧名_tidied\DSC0001.jpg'
+    (cache / 'state.json').write_text(json.dumps({'version': 1, 'photos': {
+        stale_a: {'keep': True, 'person_id': 7, 'role_id': 2, 'score': 88},
+        stale_b: {'keep': True},
+    }}), encoding='utf-8')
+    st = P.load_state(str(d))
+    assert '10561226/DSC01062.jpg' in st
+    assert 'DSC0001.jpg' in st
+    p = P.Photo(d / '10561226' / 'DSC01062.jpg')
+    P._restore_state([p], st, d)
+    assert p.keep is True and p.person_id == 7 and p.role_id == 2 and p.score == 88
+    p2 = P.Photo(d / 'DSC0001.jpg')
+    P._restore_state([p2], st, d)
+    assert p2.keep is True
+    # 完全找不到匹配文件的旧键保持原样（不误删数据）
+    assert P.storage._recover_rel_key(d, r'E:\旧相册\other\NOPE.jpg') is None
+
+
 def test_static_frontend_served(tmp_path, monkeypatch):
     """P2：前端拆成 web/ 静态文件，/ 返回 index.html，/static/* 返回 css/js。"""
     import threading, urllib.request

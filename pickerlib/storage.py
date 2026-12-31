@@ -44,18 +44,42 @@ def _key_to_path(root, key):
     return p if p.is_absolute() else Path(root) / p
 
 
+def _recover_rel_key(root, raw_key: str) -> str | None:
+    """失效的绝对路径键（相册被移动/改名过）→ 按"路径尾部在当前相册下真实存在"还原相对键。
+    例：E:\\26.12.26霜降感恩祭_tidied\\10561226\\DSC01062.HIF
+        → <root>\\10561226\\DSC01062.HIF 存在 → 返回 '10561226/DSC01062.HIF'。
+    从最长的路径后缀开始尝试（优先子目录结构更具体的匹配）。找不到返回 None。"""
+    try:
+        parts = [p for p in str(raw_key).replace('\\', '/').split('/') if p and ':' not in p]
+    except Exception:
+        return None
+    root_p = Path(root)
+    for k in range(len(parts), 0, -1):
+        try:
+            if root_p.joinpath(*parts[-k:]).is_file():
+                return '/'.join(parts[-k:])
+        except OSError:
+            continue
+    return None
+
+
 def _normalize_keys(root, mapping: dict) -> dict:
-    """把字典里的旧版绝对路径键归一化为相对路径键（兼容旧文件，不改写磁盘）。"""
+    """把字典里的旧版绝对路径键归一化为相对路径键（兼容旧文件，不改写磁盘）。
+    若绝对键不在当前 root 下（相册被整体移动/改名的旧数据），尝试按路径尾部
+    在当前相册下找回真实文件并还原为相对键，从而恢复 keep/人物归属等选中信息。"""
     if not isinstance(mapping, dict):
         return {}
     out = {}
+    root_p = Path(root)
     for k, v in mapping.items():
         ks = str(k)
         if Path(ks).is_absolute():
             try:
-                ks = Path(ks).resolve().relative_to(Path(root).resolve()).as_posix()
+                ks = Path(ks).resolve().relative_to(root_p.resolve()).as_posix()
             except Exception:
-                pass
+                rec = _recover_rel_key(root_p, ks)
+                if rec is not None:
+                    ks = rec
         out[ks] = v
     return out
 
