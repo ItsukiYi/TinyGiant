@@ -2224,5 +2224,32 @@ def test_legacy_absolute_keys_normalized(tmp_path):
     assert 'DSC0001.jpg' in faces and abs_key not in faces
 
 
+def test_static_frontend_served(tmp_path, monkeypatch):
+    """P2：前端拆成 web/ 静态文件，/ 返回 index.html，/static/* 返回 css/js。"""
+    import threading, urllib.request
+    srv = P.ThreadingHTTPServer(('127.0.0.1', 0), P.Handler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f'http://127.0.0.1:{port}'
+    try:
+        html = urllib.request.urlopen(base + '/', timeout=10).read().decode('utf-8')
+        assert '/static/app.js' in html and '/static/app.css' in html
+        assert '<style>' not in html[:2000]   # 已拆出，不再内嵌大段 CSS
+        rr = urllib.request.urlopen(base + '/static/app.js', timeout=10)
+        body = rr.read()
+        assert rr.status == 200 and len(body) > 10000
+        assert 'javascript' in (rr.headers.get('Content-Type') or '')
+        rc = urllib.request.urlopen(base + '/static/app.css', timeout=10)
+        assert rc.status == 200 and b'#' in rc.read()
+        # 路径白名单：不允许任意文件
+        try:
+            urllib.request.urlopen(base + '/static/../picker.py', timeout=10)
+            assert False, 'should be blocked'
+        except urllib.error.HTTPError as e:
+            assert e.code == 404
+    finally:
+        srv.shutdown()
+
+
 if __name__ == '__main__':
     pytest.main([__file__, '-v'])

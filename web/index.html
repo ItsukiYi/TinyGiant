@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>连拍挑选</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<div class="hdr">
+  <div class="menubar">
+    <span class="app-title">📷 连拍挑选</span>
+    <div class="menu" data-menu="file">
+      <span class="mi-title" onclick="toggleMenu(this)">文件</span>
+      <div class="menu-drop">
+        <button class="mi" onclick="focusDir()">打开目录…<span class="kbd">Ctrl+O</span></button>
+        <button class="mi" onclick="browseDir()">浏览文件夹…</button>
+        <button class="mi" id="backBtn" onclick="backToAlbums()">返回相册</button>
+        <div class="mi-sep"></div>
+        <button class="mi" id="exportMi" onclick="exportARW()">导出 ARW<span class="kbd" id="exportMiCnt"></span></button>
+        <div class="mi-sep"></div>
+        <button class="mi" onclick="openAlbumPanel()">相册管理…<span class="kbd" id="albumRootCnt"></span></button>
+      </div>
+    </div>
+    <div class="menu" data-menu="view">
+      <span class="mi-title" onclick="toggleMenu(this)">视图</span>
+      <div class="menu-drop">
+        <button class="mi" id="filterBtn" onclick="toggleFilterPanel()"><span class="chk"></span>筛选…</button>
+        <div class="mi-sep"></div>
+        <button class="mi" data-keep-open onclick="setPregenMode('auto')"><span class="chk" id="pregenAutoChk"></span>缩略图预加载：按相册（自动）</button>
+        <button class="mi" data-keep-open onclick="setPregenMode('on')"><span class="chk" id="pregenOnChk"></span>缩略图预加载：始终开启</button>
+        <button class="mi" data-keep-open onclick="setPregenMode('off')"><span class="chk" id="pregenOffChk"></span>缩略图预加载：关闭</button>
+        <button class="mi" id="pregenRunBtn" onclick="runPregenNow()" title="对当前打开的相册立即生成缩略图（一次性执行，可随时点主页打断）">立即生成缩略图…</button>
+        <div class="mi-sep"></div>
+        <button class="mi" id="debugBtn" onclick="toggleDebug()"><span class="chk" id="debugChk"></span>调试</button>
+        <button class="mi" id="logBtn" onclick="toggleLog()"><span class="chk" id="logChk"></span>日志</button>
+      </div>
+    </div>
+    <div class="menu" data-menu="score">
+      <span class="mi-title" onclick="toggleMenu(this)">评分</span>
+      <div class="menu-drop">
+        <button class="mi" id="scoreBtn" onclick="openScorePanel()"><span class="chk"></span>质量评分…</button>
+      </div>
+    </div>
+    <div class="menu" data-menu="classify">
+      <span class="mi-title" onclick="toggleMenu(this)">分类</span>
+      <div class="menu-drop">
+        <button class="mi" id="classifyBtn" onclick="openClassifyPanel()"><span class="chk"></span>人物识别…</button>
+        <div class="mi-sep"></div>
+        <button class="mi" onclick="cleanupPersons()">清理人物库</button>
+      </div>
+    </div>
+    <div class="menu" data-menu="help">
+      <span class="mi-title" onclick="toggleMenu(this)">帮助</span>
+      <div class="menu-drop">
+        <button class="mi" id="reloadBtn" onclick="hotReload(event)" title="点击=仅前端热更新，Shift+点击=重启整个服务">热更新前端<span class="kbd">Shift=重启</span></button>
+        <button class="mi" onclick="aboutInfo()">使用说明…</button>
+      </div>
+    </div>
+    <span class="stats" id="st" style="margin-left:auto;padding-right:10px">加载中…</span>
+  </div>
+  <div class="toolbar">
+    <div class="dir-row">
+      <input id="dirInput" type="text" placeholder="D:\0_camera\..." value="" onkeydown="if(event.key==='Enter')openDir()">
+      <button class="btn btn-open" id="openBtn" onclick="openDir()">打开</button>
+      <button class="btn" style="background:#555;color:#ccc;padding:5px 10px" onclick="browseDir()">📂 浏览</button>
+      <button class="btn" id="homeBtn" onclick="backToAlbums()" style="display:none;background:#27ae60;color:#fff;font-weight:600" title="返回相册主界面">⌂ 主界面</button>
+    </div>
+    <div class="del-row" style="flex:1 1 auto;min-width:0">
+      <span style="color:#999;font-size:12px">🗑️</span>
+      <select id="delMode" onchange="updDelBtn()">
+        <option value="selected">选中的</option>
+        <option value="unselected">未选中的</option>
+      </select>
+      <span style="color:#555">|</span>
+      <label><input type="checkbox" id="tJPG" checked onchange="updDelBtn()">JPG</label>
+      <label><input type="checkbox" id="tHIF" onchange="updDelBtn()">HIF/HEIC</label>
+      <label><input type="checkbox" id="tRAW" checked onchange="updDelBtn()">ARW</label>
+      <span class="stats" id="delPreview" style="font-size:11px;color:#888"></span>
+      <span style="flex:1"></span>
+      <button class="btn export" id="exportBtn" onclick="exportARW()" disabled>导出ARW</button>
+      <button class="btn del" id="delBtn" onclick="execDel()" disabled>删除</button>
+    </div>
+  </div>
+</div>
+<div id="taskBar">
+  <div class="tb-row">
+    <span class="tb-name" id="tbName">任务</span>
+    <span class="tb-phase" id="tbPhase"></span>
+    <span class="tb-count" id="tbCount"></span>
+  </div>
+  <div class="tb-track"><div class="tb-fill" id="tbFill"></div></div>
+  <div class="tb-detail" id="tbDetail"></div>
+  <div class="tb-head" id="tbHead"></div>
+</div>
+<div id="mergeBar" style="display:none;background:#1a1a2e;border-bottom:1px solid #333;padding:4px 16px;gap:6px;flex-wrap:wrap;align-items:center"></div>
+<div class="layout">
+  <div class="main" id="mainArea">
+    <div id="grp"></div>
+    <div class="note" id="noteBar">左键切换保留 · 右键预览大图</div>
+  </div>
+  <div class="side closed" id="side">
+    <button class="side-close" onclick="closePreview()">✕</button>
+    <div class="side-img" id="pvArea">
+      <div class="side-hint" id="pvHint">点击照片查看大图</div>
+      <div class="iw" id="pvWrap" style="display:none"><img id="pvImg"><canvas id="pvCanvas" style="position:absolute;top:0;left:0;width:100%;height:100%;pointer-events:none;display:none"></canvas></div>
+    </div>
+    <div class="pv-progress" id="pvBar" style="height:3px;background:#333;border-radius:0">
+      <div style="height:100%;width:0%;background:#2980b9;transition:width .3s" id="pvBarInner"></div>
+    </div>
+    <div class="side-bar">
+      <span class="pv-name" id="pvName"></span>
+      <span class="pv-zoom" id="pvZoom">100%</span>
+    </div>
+  </div>
+</div>
+
+<div class="modal" id="md"><div class="mc" id="mb"></div></div>
+
+<!-- 质量评分面板（独立于人物识别） -->
+<div class="modal" id="scorePanel">
+  <div class="mc" style="max-width:400px">
+    <h2>⭐ 质量评分</h2>
+    <p style="color:#888;font-size:12px">连拍分组 + 按维度打分并推荐星标（未勾选维度不计入总分）</p>
+    <label><input type="checkbox" id="dimSharp" checked onchange="updateScoreDims()"> 对焦/清晰度</label><br>
+    <label><input type="checkbox" id="dimFace" checked onchange="updateScoreDims()"> 表情/人脸</label><br>
+    <label><input type="checkbox" id="dimExp" checked onchange="updateScoreDims()"> 曝光</label><br>
+    <label><input type="checkbox" id="dimContrast" checked onchange="updateScoreDims()"> 对比度</label>
+    <p style="color:#666;font-size:11px;margin-top:8px">会先补全缩略图缓存（打分需要）</p>
+    <div class="ma">
+      <button class="btn btn-cancel" onclick="closeScorePanel()">取消</button>
+      <button class="btn" style="background:#e67e22;color:#fff" onclick="confirmScoring()">开始评分</button>
+    </div>
+  </div>
+</div>
+
+<!-- 人物识别面板（独立栏目） -->
+<div class="modal" id="classifyPanel">
+  <div class="mc" style="max-width:420px">
+    <h2>👤 人物识别</h2>
+    <p style="color:#888;font-size:12px">对本相册人脸做聚类，合并/新建全局人物，并归类角色</p>
+    <label><input type="checkbox" id="taskPersons" checked> 人物识别聚类（同一人自动归为一簇）</label><br>
+    <label><input type="checkbox" id="taskRoles" checked> 角色自动归类（按角色库示例匹配）</label>
+    <p style="color:#666;font-size:11px;margin-top:8px">结果为“待确认”时，可在分类栏双击改名、右键合并</p>
+    <div class="ma">
+      <button class="btn btn-cancel" onclick="closeClassifyPanel()">取消</button>
+      <button class="btn" style="background:#8e44ad;color:#fff" onclick="confirmClassify()">开始识别</button>
+    </div>
+  </div>
+</div>
+
+<!-- 筛选面板 -->
+<div class="modal" id="filterPanel">
+  <div class="mc" style="max-width:340px">
+    <h2>🎚 视图筛选</h2>
+    <p style="color:#888;font-size:12px">按分数区间</p>
+    <select id="filterScore" onchange="applyFilter()">
+      <option value="">全部分数</option>
+      <option value="80">≥ 80</option>
+      <option value="60-79">60 - 79</option>
+      <option value="40-59">40 - 59</option>
+      <option value="lt40">&lt; 40</option>
+      <option value="0">0（废片）</option>
+    </select>
+    <p style="color:#888;font-size:12px;margin-top:10px">按标签</p>
+    <div id="filterTags">
+      <label><input type="checkbox" value="废片" onchange="applyFilter()"> 废片</label>
+      <label><input type="checkbox" value="闭眼" onchange="applyFilter()"> 闭眼</label>
+      <label><input type="checkbox" value="欠曝" onchange="applyFilter()"> 欠曝</label>
+      <label><input type="checkbox" value="过曝" onchange="applyFilter()"> 过曝</label>
+      <label><input type="checkbox" value="wink" onchange="applyFilter()"> wink</label>
+      <label><input type="checkbox" value="合照" onchange="applyFilter()"> 合照</label>
+      <label><input type="checkbox" value="待确认" onchange="applyFilter()"> 待确认</label>
+    </div>
+    <div class="ma">
+      <button class="btn btn-cancel" onclick="closeFilterPanel()">关闭</button>
+      <button class="btn" onclick="resetFilter()">清除筛选</button>
+    </div>
+  </div>
+</div>
+
+<!-- 相册管理面板 -->
+<div class="modal" id="albumPanel">
+  <div class="mc" style="max-width:560px">
+    <h2>🗂 相册管理</h2>
+    <p style="color:#888;font-size:12px">添加一个或多个相册根目录（如 D:\0_camera），自动检索底下的照片文件夹。全局人物/角色库保存在第一个相册根目录的 <code>_tg_global</code>。</p>
+    <div id="albumRootList"></div>
+    <div style="display:flex;gap:6px;margin:10px 0">
+      <input id="albumRootInput" type="text" placeholder="相册根目录路径" style="flex:1;background:#1a1a1a;border:1px solid #444;border-radius:4px;padding:5px 10px;color:#ddd;font-size:12px;outline:none" onkeydown="if(event.key==='Enter')addAlbumRoot()">
+      <button class="btn" onclick="browseAlbumRoot()">浏览…</button>
+      <button class="btn" style="background:#2980b9;color:#fff" onclick="addAlbumRoot()">添加</button>
+    </div>
+    <div class="ma">
+      <button class="btn btn-cancel" onclick="closeAlbumPanel()">关闭</button>
+      <button class="btn" onclick="rescanAlbums()">重新扫描</button>
+    </div>
+  </div>
+</div>
+
+<div id="logPanel"></div>
+
+<script src="/static/app.js"></script>
+</body>
+</html>
