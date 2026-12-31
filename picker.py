@@ -920,9 +920,9 @@ def scan(root: str, max_gap: int = 0, time_gap: int = 0, start_workers: bool = F
         _task_end('扫描完成：无照片')
         return []
 
-    # 还原持久化状态（keep/star/score）
+    # 还原持久化状态（keep/star/score）；键为相册内相对路径（重命名后仍然有效）
     state = load_state(str(root))
-    _restore_state(photos, state)
+    _restore_state(photos, state, root)
     # 反向选中：检测历史导出目录，把仍在原相册中的已导出 ARW 对应照片默认选中
     # （仅对尚无持久化记录的照片生效，不覆盖用户已保存的手动选择）
     newly_marked = _mark_previously_exported(root, photos, state)
@@ -938,7 +938,8 @@ def scan(root: str, max_gap: int = 0, time_gap: int = 0, start_workers: bool = F
             break
         _task_tick(i)
         sig = _photo_sig(p.preview)
-        rec = dates.get(str(p.preview)) if sig else None
+        dkey = _rel_key(root, p.preview)
+        rec = dates.get(dkey) if sig else None
         if rec and rec.get('sig') == sig and rec.get('dt'):
             try:
                 p._dt = datetime.fromisoformat(rec['dt'])
@@ -946,7 +947,7 @@ def scan(root: str, max_gap: int = 0, time_gap: int = 0, start_workers: bool = F
                 p._dt = None
         else:
             p._dt = _best_dt(p)
-            dates[str(p.preview)] = {'sig': sig, 'dt': p._dt.isoformat() if p._dt else None}
+            dates[dkey] = {'sig': sig, 'dt': p._dt.isoformat() if p._dt else None}
             dates_dirty = True
     if dates_dirty:
         _save_dates(root, dates)
@@ -1223,6 +1224,36 @@ def _write_preview_full(root: Path, photo, data: bytes) -> None:
     except Exception:
         pass
 
+# ── 相册内相对路径键（state / faces / dates 通用）──────────
+# 键用"相册内相对路径（/ 分隔）"而不是绝对路径：文件夹重命名/移动后键仍有效，
+# 不再需要 _migrate_album_paths 去批量改写。读取旧版绝对路径键时自动归一化。
+def _rel_key(root, path) -> str:
+    """返回 path 相对 root 的键（POSIX 风格）；不在 root 下则回退 str(path)。"""
+    try:
+        return Path(path).resolve().relative_to(Path(root).resolve()).as_posix()
+    except Exception:
+        return str(path)
+
+def _key_to_path(root, key):
+    """把相对键（或旧版绝对路径）还原为绝对路径。"""
+    p = Path(str(key).replace('\\', '/'))
+    return p if p.is_absolute() else Path(root) / p
+
+def _normalize_keys(root, mapping: dict) -> dict:
+    """把字典里的旧版绝对路径键归一化为相对路径键（兼容旧文件，不改写磁盘）。"""
+    if not isinstance(mapping, dict):
+        return {}
+    out = {}
+    for k, v in mapping.items():
+        ks = str(k)
+        if Path(ks).is_absolute():
+            try:
+                ks = Path(ks).resolve().relative_to(Path(root).resolve()).as_posix()
+            except Exception:
+                pass
+        out[ks] = v
+    return out
+
 # ── 拍摄时间持久化缓存 ──────────────────────────────────
 # 打开相册时对每张照片读 EXIF 是主要耗时（PIL 约 7ms/张）。
 # 用 dates.json 按 (mtime, size) 缓存解析结果，未变化的文件直接复用，
@@ -1234,7 +1265,7 @@ def _load_dates(root: Path) -> dict:
     try:
         p = _dates_path(root)
         if p.exists():
-            return json.loads(p.read_text(encoding='utf-8'))
+            return _normalize_keys(root, json.loads(p.read_text(encoding='utf-8')))
     except Exception:
         pass
     return {}
@@ -1256,14 +1287,15 @@ def _faces_path(root: Path) -> Path:
     return _cache_dir(root) / 'faces.json'
 
 def _load_faces(root: Path) -> dict:
-    """读取人脸检测缓存 {path: {sig, faces}}。模型与当前 _RECOG_MODEL 不一致 → 忽略（重新检测）。"""
+    """读取人脸检测缓存 {相对路径: {sig, faces}}。模型与当前 _RECOG_MODEL
+    不一致 → 忽略（重新检测）。旧版绝对路径键会自动归一化为相对键。"""
     try:
         p = _faces_path(root)
         if p.exists():
             d = json.loads(p.read_text(encoding='utf-8'))
             if isinstance(d, dict) and isinstance(d.get('faces'), dict):
                 if d.get('model') == _RECOG_MODEL:
-                    return d['faces']
+                    return _normalize_keys(root, d['faces'])
     except Exception:
         pass
     return {}
@@ -1470,14 +1502,15 @@ def _state_path(root) -> Path:
     return _cache_dir(Path(str(root)).resolve()) / 'state.json'
 
 def save_state(root, groups) -> None:
-    """把 keep/star/score 落盘到 _tg_cache/state.json（按路径键，原子写）。"""
+    """把 keep/star/score 落盘到 _tg_cache/state.json（相册内相对路径键，原子写）。
+    相对键使相册文件夹重命名/移动后状态仍然有效（旧版绝对路径键由 load_state 兼容归一化）。"""
     try:
         sp = _state_path(root)
         sp.parent.mkdir(parents=True, exist_ok=True)
         photos = {}
         for g in groups:
             for p in g:
-                photos[str(p.preview)] = {
+                photos[_rel_key(root, p.preview)] = {
                     'keep': p.keep, 'star': p.star,
                     'score': p.score, 's_sharp': p.score_sharp,
                     's_exp': p.score_exp, 's_contrast': p.score_contrast,
@@ -1488,7 +1521,7 @@ def save_state(root, groups) -> None:
                     'is_group': p.is_group,
                     'group_pids': list(p.group_pids),
                 }
-        data = {'version': 1, 'photos': photos}
+        data = {'version': 2, 'key': 'relpath', 'photos': photos}
         tmp = sp.with_suffix('.json.tmp')
         with open(tmp, 'w', encoding='utf-8') as f:
             json.dump(data, f, ensure_ascii=False)
@@ -1497,21 +1530,26 @@ def save_state(root, groups) -> None:
         print(f"  !! 保存状态失败: {e}")
 
 def load_state(root) -> dict:
-    """读取持久化状态 {path: {...}}；文件缺失或损坏返回 {}。"""
+    """读取持久化状态 {相对路径键: {...}}；文件缺失或损坏返回 {}。
+    旧版（绝对路径键）自动归一化为相对路径键（不改写磁盘，下次 save 时迁移）。"""
     try:
         sp = _state_path(root)
         if not sp.exists():
             return {}
         with open(sp, 'r', encoding='utf-8') as f:
             data = json.load(f)
-        return data.get('photos', {})
+        return _normalize_keys(root, data.get('photos', {}))
     except Exception:
         return {}
 
-def _restore_state(photos, state: dict) -> None:
-    """用 load_state 的结果还原 Photo 的 keep/star/score。"""
+def _restore_state(photos, state: dict, root=None) -> None:
+    """用 load_state 的结果还原 Photo 的 keep/star/score。
+    state 的键为相对路径；root 缺省时用照片所在目录推断（兼容直接调用的测试/旧代码）。"""
     for p in photos:
-        rec = state.get(str(p.preview))
+        key = _rel_key(root, p.preview) if root is not None else p.preview.name
+        rec = state.get(key)
+        if rec is None and root is not None:
+            rec = state.get(str(p.preview))   # 兼容未归一化的绝对路径键
         if not rec:
             continue
         p.keep = bool(rec.get('keep', False))
@@ -1573,7 +1611,7 @@ def _latest_export_dir(root: Path) -> Path | None:
 def _mark_previously_exported(root: Path, photos: list, state: dict | None = None) -> int:
     """反向选中：检测相册内"挑选_YYYYMMDD_HHMMSS"导出目录里的 ARW 文件名。
     若这些 ARW 仍存在于原相册（photo.raw 存在），则对应照片默认标记 keep=True（提醒已导出过）。
-    state 为已加载的持久化状态（{path: {...}}）：仅当该照片尚无持久化记录（首次发现）时才自动选中，
+    state 为已加载的持久化状态（{相对路径键: {...}}）：仅当该照片尚无持久化记录（首次发现）时才自动选中，
     否则尊重用户此前在界面上的手动选择（含取消），不覆盖。
     返回本次新标记选中的照片数（供调用方决定是否持久化）。"""
     exported = _exported_arw_names(root)
@@ -1582,7 +1620,7 @@ def _mark_previously_exported(root: Path, photos: list, state: dict | None = Non
     count = 0
     for p in photos:
         if p.raw and p.raw.name in exported:
-            if state is None or str(p.preview) not in state:
+            if state is None or _rel_key(root, p.preview) not in state:
                 p.keep = True
                 count += 1
     if count:
@@ -3038,7 +3076,9 @@ def _build_album_index(root: Path) -> list:
                 state = json.loads(state_path.read_text(encoding='utf-8'))
                 photos = state.get('photos', {})
                 photo_count = len(photos)
-                cover_path = next(iter(photos.keys()), '') if photos else ''
+                if photos:
+                    # 键可能是相对路径（新版）或绝对路径（旧版），统一还原为绝对路径
+                    cover_path = str(_key_to_path(d, next(iter(photos.keys()))))
                 for v in photos.values():
                     if v.get('person_id') is not None:
                         persons.add(v['person_id'])
@@ -3242,11 +3282,12 @@ def _extract_all_faces(root, photos) -> list:
     _task_phase('人脸检测/特征提取', len(photos), 0)
     for _idx, p in enumerate(photos):
         _task_tick(_idx)
-        current_paths.add(str(p.preview))
+        fkey = _rel_key(root_p, p.preview) if root_p else str(p.preview)
+        current_paths.add(fkey)
         faces = getattr(p, '_face_data', None) or []
         if not faces:
             sig = _photo_sig(p.preview)
-            cached = faces_map.get(str(p.preview)) if sig else None
+            cached = faces_map.get(fkey) if sig else None
             if cached and cached.get('sig') == sig and cached.get('faces') is not None:
                 # 空列表也视为有效缓存（该照片确无人脸），避免每次重检
                 faces = [_face_from_json(f) for f in cached['faces']]
@@ -3259,7 +3300,7 @@ def _extract_all_faces(root, photos) -> list:
                         small = _resize_long(image, _FACE_LONG)
                         faces = _detect_faces(small)
                         p._face_data = list(faces)
-                        faces_map[str(p.preview)] = {
+                        faces_map[fkey] = {
                             'sig': sig, 'faces': [_face_to_json(f) for f in faces]}
                         faces_dirty = True
                 except Exception:

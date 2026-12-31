@@ -127,14 +127,14 @@ def test_persistence_roundtrip(tmp_path):
     P.save_state(str(tmp_path), groups)
 
     state = P.load_state(str(tmp_path))
-    rec = state[str(p.preview)]
+    rec = state['a.jpg']          # 相对路径键（相册内）
     assert rec['keep'] is True and rec['star'] is True
     assert rec['score'] == 42.0
 
     # 还原到新对象（路径相同，id 不同）
     p2 = P.Photo(tmp_path / 'a.jpg')
     p2.keep, p2.score = False, 0.0
-    P._restore_state([p2], state)
+    P._restore_state([p2], state, tmp_path)
     assert p2.keep is True
     assert p2.star is True
     assert p2.score == 42.0
@@ -1156,7 +1156,7 @@ def test_merge_pending_persists(tmp_path):
     P.scan_root = str(d)
     P.save_state(str(d), [[p1]])
     state = P.load_state(str(d))
-    rec = state[str(p1.preview)]
+    rec = state[P._rel_key(d, p1.preview)]
     assert rec.get('merge_pending') == True
 
 
@@ -1342,8 +1342,8 @@ def test_mark_exported_respects_saved_unkeep(tmp_path):
     export_dir.mkdir()
     (export_dir / 'DSC0001.ARW').write_bytes(b'x')
     p = P.Photo(d / 'DSC0001.jpg'); p.find_raw()
-    # 模拟已持久化：用户曾手动取消选中
-    state = {str(p.preview): {'keep': False}}
+    # 模拟已持久化：用户曾手动取消选中（state 键为相对路径）
+    state = {P._rel_key(d, p.preview): {'keep': False}}
     count = P._mark_previously_exported(d, [p], state)
     assert p.keep is False and count == 0
 
@@ -1358,7 +1358,7 @@ def test_scan_reverse_select_persists_and_respects_unkeep(tmp_path):
     # 首次 scan：反向选中并落盘
     P.scan(str(d), start_workers=False)
     st = P.load_state(str(d))
-    assert st[str((d / 'DSC0001.jpg').resolve())]['keep'] is True
+    assert st['DSC0001.jpg']['keep'] is True
     # 用户手动取消（模拟 toggle → save_state）
     g = P.scan(str(d), start_workers=False)
     g[0][0].keep = False
@@ -2150,6 +2150,58 @@ def test_home_returns_stale_album_cache_without_rebuild(tmp_path, monkeypatch):
     assert h._out['albums'] == old_albums       # 先展示旧缓存
     assert called['rebuild'] == 0                # 没有同步重建
     assert called['refresh'] == 1                # 触发后台刷新
+
+
+# ═══════════════════════════════════════════════════════════
+#  P1：相对路径键（重命名免疫）+ 旧格式兼容
+# ═══════════════════════════════════════════════════════════
+def test_state_survives_folder_rename(tmp_path):
+    """state.json 用相对路径键：相册文件夹重命名后，重新 scan 仍能恢复 keep/person_id。"""
+    d = tmp_path / '26.5.1原名'; d.mkdir()
+    _make_jpg(d / 'DSC0001.jpg', '2024:05:01 10:00:00')
+    _make_jpg(d / 'DSC0002.jpg', '2024:05:01 10:00:05')
+    # 保存状态（含选中 + 人物/角色归属）
+    g = P.scan(str(d), start_workers=False)
+    g[0][0].keep = True; g[0][0].person_id = 7; g[0][0].role_id = 3; g[0][0].score = 88
+    P.save_state(str(d), g)
+    # 校验写出的键是相对路径
+    raw = json.loads((d / '_tg_cache' / 'state.json').read_text(encoding='utf-8'))
+    assert 'DSC0001.jpg' in raw['photos']
+    # 重命名文件夹（不调用任何迁移函数）
+    d2 = tmp_path / '26.5.1原名_tidied'
+    d.rename(d2)
+    g2 = P.scan(str(d2), start_workers=False)
+    p = g2[0][0]
+    assert p.keep is True          # 选中保留
+    assert p.person_id == 7        # 人物归属保留
+    assert p.role_id == 3
+    assert p.score == 88
+
+
+def test_legacy_absolute_keys_normalized(tmp_path):
+    """旧版 state/faces/dates 以绝对路径为键：读取时归一化为相对键（不改写磁盘）。"""
+    d = tmp_path / 'legacy'; d.mkdir()
+    cache = d / '_tg_cache'; cache.mkdir()
+    photo = d / 'DSC0001.jpg'; photo.write_bytes(b'x')
+    abs_key = str(photo.resolve())
+    # 旧版 state.json（绝对路径键）
+    (cache / 'state.json').write_text(json.dumps({'version': 1, 'photos': {
+        abs_key: {'keep': True, 'person_id': 5}}}), encoding='utf-8')
+    st = P.load_state(str(d))
+    assert 'DSC0001.jpg' in st and abs_key not in st
+    p = P.Photo(photo)
+    P._restore_state([p], st, d)
+    assert p.keep is True and p.person_id == 5
+    # 旧版 dates.json（绝对路径键）
+    (cache / 'dates.json').write_text(json.dumps({
+        abs_key: {'sig': P._photo_sig(photo), 'dt': '2024-05-01T10:00:00'}}), encoding='utf-8')
+    dates = P._load_dates(d)
+    assert 'DSC0001.jpg' in dates and abs_key not in dates
+    # 旧版 faces.json（绝对路径键）
+    (cache / 'faces.json').write_text(json.dumps({'version': 2, 'model': P._RECOG_MODEL,
+        'faces': {abs_key: {'sig': P._photo_sig(photo), 'faces': []}}}), encoding='utf-8')
+    faces = P._load_faces(d)
+    assert 'DSC0001.jpg' in faces and abs_key not in faces
 
 
 if __name__ == '__main__':
