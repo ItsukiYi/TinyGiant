@@ -2901,8 +2901,11 @@ class Handler(BaseHTTPRequestHandler):
         return self._json({'ok': True, 'count': assigned, 'id': rid})
 
     def api_toggle(self, body):
-        # 严格布尔：避免字符串 "false" 被当成 True 把照片标成选中
-        keep = body.get('keep') is True
+        # 严格布尔且必须显式给出：字符串 "false"/"0" 等既不能当 True 选中，也不能
+        # 静默当 False 把原本选中的照片取消选中——直接拒绝（400），状态不变。
+        keep = body.get('keep')
+        if not isinstance(keep, bool):
+            return self._bad_req('keep 必须是布尔值 true 或 false')
         pid = body.get('id')
         with session.lock:
             if pid is not None:

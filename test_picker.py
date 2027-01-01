@@ -2641,13 +2641,16 @@ def test_delete_export_require_boolean_confirmed_and_validate(tmp_path, monkeypa
         assert st == 200 and d['ok']
         photos = [p for g in d['groups'] for p in g]
         kept = photos[0]['id']
-        # keep 也必须是严格布尔：字符串 "false" 不能被当成选中
-        st, d = post('/api/toggle', {'id': kept, 'keep': 'false'})
-        assert st == 200 and d['ok']
-        d2 = json.loads(urllib.request.urlopen(base + '/api/data', timeout=10).read().decode())
-        assert all(p['keep'] is False for g in d2['groups'] for p in g)
+        # keep 必须是显式布尔：非布尔/缺失 → 400，且不能把已选中的照片静默取消选中
         st, d = post('/api/toggle', {'id': kept, 'keep': True})
         assert st == 200 and d['ok']
+        for bad_keep in ('false', 'true', 0, 1, None):
+            st, d = post('/api/toggle', {'id': kept, 'keep': bad_keep})
+            assert st == 400 and d.get('ok') is False, (bad_keep, st, d)
+        st, d = post('/api/toggle', {'id': kept})
+        assert st == 400 and d.get('ok') is False
+        d2 = json.loads(urllib.request.urlopen(base + '/api/data', timeout=10).read().decode())
+        assert [p['keep'] for g in d2['groups'] for p in g] == [True, False]
 
         # confirmed 非严格布尔 → 只返回预览，绝不动文件
         for c in ('false', 'true', 1, None):
