@@ -316,10 +316,11 @@ async function openPersonPhotos(pid){
 function renderPersonPhotos(){
   const d=window._ppData;
   if(!d)return;
-  let h='<div class="albums"><div class="abanner"><h2>👤 人物${d.pid} (${d.count}张)</h2>';
+  const title=d.name?(d.name+' (人物'+d.pid+')'):('人物'+d.pid);
+  let h=`<div class="albums"><div class="abanner"><h2>👤 ${title} (${d.count}张)</h2>`;
   h+=`<button class="btn" onclick="VIEW='persons';renderPersons()">← 返回人物库</button></div>`;
   (d.photos||[]).forEach(p=>{
-    h+=`<div class="acard" onclick="window.open('${p.path.replace(/\\/g,'/')}', '_blank')">
+    h+=`<div class="acard" onclick="window.open('/preview?p=${encodeURIComponent(p.path)}&v=${CACHE_BUST}', '_blank')">
       <div class="acover"><img src="/thumb?p=${encodeURIComponent(p.path)}&v=${CACHE_BUST}" loading="lazy" onerror="this.style.display='none'"></div>
       <div class="ainfo"><div class="aname">${p.name}</div>
       <div class="ameta">${p.album}</div></div></div>`;
@@ -407,39 +408,53 @@ function toggleAssignSel(id){
 async function assignToPerson(pid){
   if(ASSIGN_SEL.size===0){alert('请先在「✎ 指定」模式下点选照片');return}
   const ids=[...ASSIGN_SEL];
-  await fetch('/api/reassign',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ids:ids,person_id:pid})});
+  const r=await fetch('/api/reassign',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ids:ids,person_id:pid})});
+  const d=await r.json().catch(()=>({ok:false,error:'服务器返回异常'}));
+  if(!d.ok){alert('指定失败: '+(d.error||'未知错误'));return}
   ASSIGN_SEL.clear();await reloadData();
   document.getElementById('st').textContent=`已指定 ${ids.length} 张到该人物`;
 }
 async function assignToRole(rid){
   if(ASSIGN_SEL.size===0){alert('请先在「✎ 指定」模式下点选照片');return}
   const ids=[...ASSIGN_SEL];
-  await fetch('/api/assign_role',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ids:ids,role_id:rid})});
+  const r=await fetch('/api/assign_role',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ids:ids,role_id:rid})});
+  const d=await r.json().catch(()=>({ok:false,error:'服务器返回异常'}));
+  if(!d.ok){alert('指定失败: '+(d.error||'未知错误'));return}
   ASSIGN_SEL.clear();await reloadData();
   document.getElementById('st').textContent=`已指定 ${ids.length} 张到该角色`;
 }
 async function createPerson(){
+  if(!ASSIGN_MODE||ASSIGN_SEL.size===0){
+    alert('新建人物：请先点「✎ 指定」并点选要归属的照片，再点「＋人物」新建并指定。');
+    return;
+  }
   const name=prompt('新建人物名称（留空则自动编号）');
   if(name===null) return;
-  // 后端 /api/reassign 支持 action=create_person（注册空 embedding 人物）
-  const r=await fetch('/api/reassign',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'create_person',name:name||''})});
+  const ids=[...ASSIGN_SEL];
+  // 新建人物并立即把所选照片指定给它（空人物不会出现在当前相册分类栏）
+  const r=await fetch('/api/reassign',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'create_person',name:name||'',ids:ids})});
   const d=await r.json();
-  if(d.ok){await reloadData()}
+  if(d.ok){ASSIGN_SEL.clear();ASSIGN_MODE=false;await reloadData();document.getElementById('st').textContent=`已新建人物并指定 ${d.count} 张`}
   else alert('新建失败: '+(d.error||'未知错误'))
 }
 async function createRole(){
+  if(!ASSIGN_MODE||ASSIGN_SEL.size===0){
+    alert('新建角色：请先点「✎ 指定」并点选要归属的照片，再点「＋角色」新建并指定。');
+    return;
+  }
   const name=prompt('新建角色名称（如：绝区零-妮可）');
   if(name===null) return;
-  const r=await fetch('/api/assign_role',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'create',name:name})});
+  const ids=[...ASSIGN_SEL];
+  const r=await fetch('/api/assign_role',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'create',name:name||'',ids:ids})});
   const d=await r.json();
-  if(d.ok){await reloadData()}
+  if(d.ok){ASSIGN_SEL.clear();ASSIGN_MODE=false;await reloadData();document.getElementById('st').textContent=`已新建角色并指定 ${d.count} 张`}
   else alert('新建失败: '+(d.error||'未知错误'))
 }
 async function renamePerson(pid,currentName){
   const name=prompt('修改人物名称',currentName||('人物'+pid));
   if(name===null) return;
   await fetch('/api/reassign',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'rename',id:pid,name:name})});
-  await reloadData();
+  if(VIEW==='persons') await loadPersons(); else await reloadData();
 }
 async function renameRole(rid){
   const r=(DATA.roles||[]).find(x=>x.id===rid);
@@ -585,8 +600,9 @@ async function cleanupPersons(){
   if(!confirm('清理人物库中被污染/空的条目？此操作会重修全局人物库，建议先在人物库确认。'))return;
   try{
     const d=await(await fetch('/api/cleanup')).json();
-    alert('清理完成: '+(d.removed!==undefined?('移除 '+d.removed+' 个'):JSON.stringify(d)));
-    await reloadData();
+    const n=(d.cleaned!==undefined?d.cleaned:(d.removed!==undefined?d.removed:0));
+    alert(n>0?('清理完成: 移除 '+n+' 个空条目（已命名的人物不会被清理）'):'清理完成: 没有需要清理的空条目（已命名的人物不会被清理）');
+    if(VIEW==='persons') await loadPersons(); else await reloadData();
   }catch(e){alert('清理失败: '+e.message)}
 }
 

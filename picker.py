@@ -1958,6 +1958,85 @@ def _prototype_of(embs) -> 'np.ndarray | None':
         return (proto / n).astype(np.float32)
     return None
 
+def _manual_person_embeddings(photos) -> list:
+    """手动新建/指定人物时，为所选照片的主要人脸提取 embedding（供后续自动识别/合并）。
+    返回 list[list[float]]；没有人脸或失败返回 []（不抛异常，照片归属仍会保存）。
+    优先用 faces 缓存；未命中时现场检测并回填缓存，行为与 _extract_all_faces 一致。"""
+    out = []
+    root_p = Path(session.scan_root).resolve() if session.scan_root else None
+    if root_p is None:
+        return out
+    try:
+        faces_map = _load_faces(root_p)
+    except Exception:
+        faces_map = {}
+    dirty = False
+    for p in photos:
+        try:
+            fkey = _rel_key(root_p, p.preview)
+            faces = getattr(p, '_face_data', None)
+            if faces is None:
+                sig = _photo_sig(p.preview)
+                cached = faces_map.get(fkey) if sig else None
+                if cached and cached.get('sig') == sig and cached.get('faces') is not None:
+                    faces = [_face_from_json(f) for f in cached['faces']]
+                    p._face_data = list(faces)
+                else:
+                    image = _load_score_image(root_p, p)
+                    if image is None:
+                        continue
+                    faces = _detect_faces(_resize_long(image, _FACE_LONG))
+                    p._face_data = list(faces)
+                    faces_map[fkey] = {'sig': sig, 'faces': [_face_to_json(f) for f in faces]}
+                    dirty = True
+            best = None
+            for f in (faces or []):
+                if f.get('det_score', 1.0) < _FACE_MIN_DET or f.get('area', 0.0) < _FACE_MIN_AREA:
+                    continue
+                e = f.get('embedding')
+                if e is None:
+                    continue
+                if best is None or f.get('area', 0.0) > best[0]:
+                    best = (f.get('area', 0.0), e)
+            if best is not None:
+                out.append([float(x) for x in best[1]])
+        except Exception:
+            continue
+    if dirty:
+        try:
+            _save_faces(root_p, faces_map)
+        except Exception:
+            pass
+    return out
+
+
+def _iter_album_person_photos(pid: int | None = None):
+    """遍历已登记相册 state.json 中的人物照片（相对键→真实绝对路径；跳过已不存在的文件）。
+    pid 给定时仅返回该人物（主脸或合照参与者）。yield (album, Path, rec, pids)。"""
+    for alb in _load_albums().get('albums', []):
+        try:
+            root = Path(alb.get('path', ''))
+            if not root.is_dir():
+                continue
+            state = load_state(str(root))
+            for key, rec in state.items():
+                if not isinstance(rec, dict):
+                    continue
+                pids = set()
+                if rec.get('person_id') is not None:
+                    pids.add(rec['person_id'])
+                for gp in (rec.get('group_pids') or []):
+                    pids.add(gp)
+                if pid is not None and pid not in pids:
+                    continue
+                fp = _key_to_path(root, key)
+                if not fp.is_file():
+                    continue
+                yield alb, fp, rec, pids
+        except Exception:
+            continue
+
+
 def compute_persons(root, groups) -> dict:
     """人物识别主入口：文件夹内批量聚类 + 全局质心匹配。
     对每张照片设 person_id / merge_pending / is_group / group_pids，并把聚类结果持久化到全局库。
@@ -2522,12 +2601,22 @@ class Handler(BaseHTTPRequestHandler):
 
     # ── 人物/角色管理 API ─────────────────────────────
     def api_persons(self, q):
-        """GET /api/persons → 全局人物库；POST 由 do_POST 处理（此为 GET）。"""
+        """GET /api/persons → 全局人物库（计数按各相册 state.json 的真实照片引用统计）。"""
         db = _load_persons()
-        out = [{'id': int(pid), 'name': p.get('name', ''), 'count': p.get('count', 0),
-                'confirmed': p.get('confirmed', False),
-                'color': _person_color(int(pid))}
-               for pid, p in sorted(db['persons'].items(), key=lambda x: int(x[0]))]
+        counts, checked = {}, 0
+        try:
+            for _alb, _fp, _rec, pids in _iter_album_person_photos():
+                checked += 1
+                for pid in pids:
+                    counts[pid] = counts.get(pid, 0) + 1
+        except Exception:
+            checked = 0
+        out = []
+        for pid, p in sorted(db['persons'].items(), key=lambda x: int(x[0])):
+            cnt = counts.get(int(pid), 0) if checked else p.get('count', 0)
+            out.append({'id': int(pid), 'name': p.get('name', ''), 'count': cnt,
+                        'confirmed': p.get('confirmed', False),
+                        'color': _person_color(int(pid))})
         return self._json({'persons': out, 'next_id': db['next_id']})
 
     def api_roles(self, q):
@@ -2538,27 +2627,20 @@ class Handler(BaseHTTPRequestHandler):
         return self._json({'roles': out, 'next_id': db['next_id']})
 
     def api_person_photos(self, q):
-        """GET /api/person_photos?pid=1 → 跨目录返回该人物在所有相册的照片列表。"""
+        """GET /api/person_photos?pid=1 → 跨目录返回该人物在所有相册的照片列表。
+        经 load_state 归一化（相对键/相册移动改名后的旧绝对键都能还原为真实绝对路径）。"""
         pid = q.get('pid', [None])[0]
         if pid is None:
             return self._json({'ok': False, 'error': 'pid required'})
         pid = int(pid)
-        albums = _load_albums().get('albums', [])
         results = []
-        for alb in albums:
-            sp = Path(alb['path']) / '_tg_cache' / 'state.json'
-            if not sp.exists():
-                continue
-            try:
-                state = json.loads(sp.read_text(encoding='utf-8'))
-                for ppath, v in state.get('photos', {}).items():
-                    if v.get('person_id') == pid:
-                        results.append({'path': ppath, 'name': Path(ppath).name,
-                                        'album': alb['name'], 'keep': v.get('keep', False),
-                                        'star': v.get('star', False), 'score': v.get('score', 0)})
-            except Exception:
-                pass
-        return self._json({'pid': pid, 'photos': results, 'count': len(results)})
+        for alb, fp, rec, _pids in _iter_album_person_photos(pid):
+            results.append({'path': str(fp), 'name': fp.name,
+                            'album': alb.get('name') or Path(alb.get('path', '')).name,
+                            'keep': rec.get('keep', False), 'star': rec.get('star', False),
+                            'score': rec.get('score', 0)})
+        name = _load_persons().get('persons', {}).get(str(pid), {}).get('name', '')
+        return self._json({'pid': pid, 'name': name, 'photos': results, 'count': len(results)})
 
     def api_merge_suggestions(self):
         return self._json({'suggestions': _compute_merge_suggestions()})
@@ -2571,16 +2653,22 @@ class Handler(BaseHTTPRequestHandler):
         """POST /api/reassign {ids, person_id, action?, target_id?, name?}"""
         action = body.get('action', 'reassign')
         if action == 'create_person':
+            # 新建人物并可直接指定所选照片（ids）；空人物不会出现在分类栏，要求至少指定一张照片
+            ids = [int(x) for x in (body.get('ids') or [])]
+            if not ids:
+                return self._json({'ok': False,
+                                   'error': '请先点「✎ 指定」选中至少一张照片，再新建人物并指定'}, 400)
             with _persons_lock:
                 persons = _load_persons()
                 pid = persons['next_id']
-                # 与 v4 人物结构统一：空 embeddings + 命名即确认（便于后续匹配/合并）
+                # 与 v4 人物结构统一；手动新建即确认（清理人物库不会误删）
                 name = body.get('name', '') or ''
                 persons['persons'][str(pid)] = {'embeddings': [], 'count': 0,
-                    'exemplar': '', 'name': name, 'confirmed': bool(name), 'prototype': None}
+                    'exemplar': '', 'name': name, 'confirmed': True, 'prototype': None}
                 persons['next_id'] = pid + 1
                 _save_persons(persons)
-            return self._json({'ok': True, 'id': pid})
+            assigned = self._assign_person(ids, pid)
+            return self._json({'ok': True, 'id': pid, 'count': assigned})
         if action == 'rename':
             _rename_person(int(body['id']), body.get('name', ''))
             return self._json({'ok': True})
@@ -2602,25 +2690,64 @@ class Handler(BaseHTTPRequestHandler):
         # 默认：批量改 person_id
         ids = body.get('ids', [])
         pid = body.get('person_id')
+        if pid is not None:
+            try:
+                pid = int(pid)
+            except (TypeError, ValueError):
+                return self._json({'ok': False, 'error': 'person_id 无效'}, 400)
+            if str(pid) not in _load_persons().get('persons', {}):
+                return self._json({'ok': False, 'error': '人物不存在，可能已被清理或删除'}, 400)
+        assigned = self._assign_person(ids, pid)
+        return self._json({'ok': True, 'count': assigned})
+
+    def _assign_person(self, ids, pid):
+        """把照片（按当前会话 id）指定给 pid；pid=None 表示清除归属。
+        指定后从人脸特征更新该人物（新建人物因此能被后续自动识别复用）。返回实际赋值张数。"""
+        if pid is not None:
+            with _persons_lock:
+                if str(pid) not in _load_persons().get('persons', {}):
+                    return 0
+        assigned_photos = []
         with session.lock:
             for tid in ids:
-                p = get_photo_by_id(int(tid))
+                try:
+                    p = get_photo_by_id(int(tid))
+                except (TypeError, ValueError):
+                    p = None
                 if p:
                     p.person_id = pid
+                    if pid is not None:
+                        p.merge_pending = False
+                    assigned_photos.append(p)
             save_state(session.scan_root, session.groups)
-        return self._json({'ok': True, 'count': len(ids)})
+        if pid is not None and assigned_photos:
+            try:
+                for emb in _manual_person_embeddings(assigned_photos):
+                    _update_person(pid, emb)
+            except Exception:
+                traceback.print_exc()
+        return len(assigned_photos)
 
     def api_assign_role(self, body):
         """POST /api/assign_role {ids: [photo_id...], role_id: int|null, action?, name?}"""
         action = body.get('action', 'assign')
         if action == 'create':
+            ids = [int(x) for x in (body.get('ids') or [])]
+            if not ids:
+                return self._json({'ok': False,
+                                   'error': '请先点「✎ 指定」选中至少一张照片，再新建角色并指定'}, 400)
             with _persons_lock:
                 roles = _load_roles()
                 rid = roles['next_id']
                 roles['roles'][str(rid)] = {'name': body.get('name', ''), 'exemplars': [], 'color': _person_color(rid + 100)}
                 roles['next_id'] = rid + 1
                 _save_roles(roles)
-            return self._json({'ok': True, 'id': rid})
+            # 复用角色指定逻辑（同时写入 exemplars 与 photos.role_id）
+            new_body = dict(body)
+            new_body['action'] = 'assign'
+            new_body['role_id'] = rid
+            new_body['ids'] = ids
+            return self._api_assign_role_impl(new_body, rid)
         if action == 'rename':
             _rename_role(int(body['id']), body.get('name', ''))
             return self._json({'ok': True})
@@ -2636,9 +2763,18 @@ class Handler(BaseHTTPRequestHandler):
                             p.role_id = None
                 save_state(session.scan_root, session.groups)
             return self._json({'ok': True})
-        # 默认：分配角色
-        ids = body.get('ids', [])
         rid = body.get('role_id')
+        return self._api_assign_role_impl(body, rid)
+
+    def _api_assign_role_impl(self, body, rid):
+        ids = body.get('ids', [])
+        if rid is not None:
+            try:
+                rid = int(rid)
+            except (TypeError, ValueError):
+                return self._json({'ok': False, 'error': 'role_id 无效'}, 400)
+            if str(rid) not in _load_roles().get('roles', {}):
+                return self._json({'ok': False, 'error': '角色不存在，可能已被删除'}, 400)
         with session.lock:
             for tid in ids:
                 p = get_photo_by_id(int(tid))
@@ -2658,7 +2794,7 @@ class Handler(BaseHTTPRequestHandler):
                                         exs[:] = exs[-10:]
                                 _save_roles(roles)
             save_state(session.scan_root, session.groups)
-        return self._json({'ok': True, 'count': len(ids)})
+        return self._json({'ok': True, 'count': len(ids), 'id': rid})
 
     def api_toggle(self, body):
         keep = body.get('keep', False)

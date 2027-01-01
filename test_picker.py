@@ -2293,5 +2293,148 @@ def test_static_frontend_served(tmp_path, monkeypatch):
         srv.shutdown()
 
 
+def _isolate_global_state(monkeypatch, tmp_path):
+    """把配置/全局人物角色库/相册登记全部指向临时目录，避免测试读写真实用户数据。"""
+    _setattr(monkeypatch, P, '_roots_path', lambda: tmp_path / 'roots.json')
+    _setattr(monkeypatch, P, '_archived_path', lambda: tmp_path / 'archived.json')
+    _setattr(monkeypatch, P, '_global_root', lambda: tmp_path / '_tg_global')
+    # 防止旧位置 ~/.tgphoto/{persons,roles}.json 的迁移回退读到真实用户数据
+    monkeypatch.setattr(Path, 'home', lambda: tmp_path / 'home')
+    P.storage._global_root_cache = None
+    P.storage._PERSONS_MEM = None
+    P.storage._FOLDER_STATES_MEM = None
+    monkeypatch.setattr(P.session, 'scan_root', '')
+    monkeypatch.setattr(P.session, 'current_dir', '')
+    monkeypatch.setattr(P.session, 'groups', [])
+    monkeypatch.setattr(P.session, 'photo_list', [])
+    monkeypatch.setattr(P.session, 'photo_dict', {})
+    P.session.renew()
+    P.session.set_paused(False)
+
+
+def test_cleanup_persons_keeps_confirmed_manual(tmp_path, monkeypatch):
+    """清理人物库只清「未命名且未确认的无特征空条目」，手动新建/命名的人物即使
+    暂时没有 embedding 也不能删（否则照片 person_id 悬空、用户刚建的人物消失）。"""
+    _isolate_global_state(monkeypatch, tmp_path)
+    P._save_persons({'version': 4, 'persons': {
+        '1': {'embeddings': [], 'count': 0, 'name': '新人物', 'confirmed': True, 'prototype': None},
+        '2': {'embeddings': [], 'count': 0, 'name': '', 'confirmed': False, 'prototype': None},
+        '3': {'embeddings': [], 'count': 0, 'name': '', 'confirmed': True, 'prototype': None},
+        '4': {'embeddings': [[1.0, 0.0]], 'count': 1, 'name': '', 'confirmed': False, 'prototype': [1.0, 0.0]},
+    }, 'next_id': 5})
+    rep = P.cleanup_persons()
+    assert rep['cleaned'] == 1 and rep['details'] == [{'person': 2}]
+    db = P._load_persons()['persons']
+    assert set(db) == {'1', '3', '4'}
+
+
+def test_person_role_create_assign_cleanup_flow(tmp_path, monkeypatch):
+    """HTTP 端到端：新建人物/角色必须同时指定所选照片（不再产生不可见的空人物），
+    指定后 /api/data、/api/persons、/api/person_photos 计数一致且可查看图片；
+    清理人物库不误删已建人物；非法人物/角色 id 被拒绝。全部在临时目录中进行。"""
+    import threading, urllib.request, urllib.error, urllib.parse
+    _isolate_global_state(monkeypatch, tmp_path)
+    root = tmp_path / 'camera'; root.mkdir()
+    alb = root / 'albumA'; alb.mkdir()
+    for i in range(1, 4):
+        _make_jpg(alb / f'DSC{i:04d}.jpg', f'2024:01:01 10:00:0{i}')
+    P._save_roots([str(root)])
+    P._save_albums({'version': 1, 'albums': [{'path': str(alb), 'name': 'albumA'}]})
+    # 不跑真实人脸模型：返回固定 embedding（测试只验证入库/归属/计数逻辑）
+    _setattr(monkeypatch, P, '_manual_person_embeddings',
+             lambda photos: [[1.0, 0.0, 0.0, 0.0] for _ in photos])
+
+    srv = P.ThreadingHTTPServer(('127.0.0.1', 0), P.Handler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f'http://127.0.0.1:{port}'
+
+    def get(p):
+        with urllib.request.urlopen(base + p, timeout=30) as r:
+            return json.loads(r.read().decode())
+
+    def post(p, body):
+        req = urllib.request.Request(base + p, data=json.dumps(body).encode(),
+                                     headers={'Content-Type': 'application/json'})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return r.status, json.loads(r.read().decode())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read().decode())
+
+    try:
+        st, d = post('/api/scan', {'directory': str(alb)})
+        assert st == 200 and d['ok'] and d['view'] == 'photos'
+        photos = [p for g in d['groups'] for p in g]
+        assert len(photos) == 3
+        ids = [p['id'] for p in photos]
+
+        # 不选照片就新建 → 拒绝，且不产生孤儿人物
+        st, d = post('/api/reassign', {'action': 'create_person', 'name': '测试人物'})
+        assert st == 400 and d['ok'] is False and '指定' in d['error']
+        assert get('/api/persons')['persons'] == []
+
+        # 选中 2 张 → 新建人物并指定
+        st, d = post('/api/reassign', {'action': 'create_person', 'name': '测试人物', 'ids': ids[:2]})
+        assert st == 200 and d['ok'] and d['count'] == 2
+        pid = d['id']
+        data = get('/api/data')
+        pr = next(p for p in data['persons'] if p['id'] == pid)
+        assert pr['name'] == '测试人物' and pr['count'] == 2 and pr['confirmed'] is True
+        assert [p['person_id'] for p in [x for g in data['groups'] for x in g]] == [pid, pid, None]
+        # 人物学到特征（后续自动识别/合并可用）
+        dbp = P._load_persons()['persons'][str(pid)]
+        assert dbp['prototype'] and len(dbp['embeddings']) == 2 and dbp['count'] == 2
+
+        # 再指定第 3 张 → 计数 3
+        st, d = post('/api/reassign', {'ids': [ids[2]], 'person_id': pid})
+        assert st == 200 and d['ok'] and d['count'] == 1
+        data = get('/api/data')
+        assert next(p for p in data['persons'] if p['id'] == pid)['count'] == 3
+
+        # 清理人物库：已建人物不被清理（预置一个未确认空垃圾条目验证清理功能仍有效）
+        persons = P._load_persons()
+        persons['persons']['99'] = {'embeddings': [], 'count': 0, 'name': '', 'confirmed': False, 'prototype': None}
+        P._save_persons(persons)
+        rep = get('/api/cleanup')
+        assert rep['cleaned'] == 1 and rep['details'] == [{'person': 99}]
+        assert get('/api/persons')['persons'][0]['id'] == pid
+
+        # /api/persons 与 /api/person_photos：按相册 state.json 真实引用统计，路径为存在的绝对路径
+        plist = get('/api/persons')['persons']
+        assert len(plist) == 1 and plist[0]['count'] == 3 and plist[0]['name'] == '测试人物'
+        pp = get('/api/person_photos?pid=' + str(pid))
+        assert pp['count'] == 3 and pp['name'] == '测试人物'
+        assert all(Path(x['path']).is_absolute() and Path(x['path']).is_file() for x in pp['photos'])
+        assert all(x['album'] == 'albumA' for x in pp['photos'])
+        # 人物库缩略图可经 HTTP 取到
+        with urllib.request.urlopen(base + '/thumb?p=' + urllib.parse.quote(pp['photos'][0]['path']),
+                                    timeout=30) as r:
+            body = r.read()
+            assert r.status == 200 and body[:2] == b'\xff\xd8' and len(body) > 1000
+
+        # 非法人物 id：拒绝且不破坏原归属
+        st, d = post('/api/reassign', {'ids': [ids[0]], 'person_id': 999})
+        assert st == 400 and d['ok'] is False
+        data = get('/api/data')
+        assert [p['person_id'] for p in [x for g in data['groups'] for x in g]] == [pid, pid, pid]
+
+        # 角色：不选照片新建被拒；选 1 张新建成功并写入 role_id 与 exemplar
+        st, d = post('/api/assign_role', {'action': 'create', 'name': '角色A'})
+        assert st == 400 and d['ok'] is False
+        st, d = post('/api/assign_role', {'action': 'create', 'name': '角色A', 'ids': [ids[0]]})
+        assert st == 200 and d['ok'] and d['count'] == 1
+        rid = d['id']
+        data = get('/api/data')
+        rl = next(r for r in data['roles'] if r['id'] == rid)
+        assert rl['name'] == '角色A' and rl['count'] == 1
+        assert [x['role_id'] for x in [p for g in data['groups'] for p in g]] == [rid, None, None]
+        assert str(alb / 'DSC0001.jpg') in P._load_roles()['roles'][str(rid)]['exemplars']
+        st, d = post('/api/assign_role', {'ids': [ids[1]], 'role_id': 999})
+        assert st == 400 and d['ok'] is False
+    finally:
+        srv.shutdown()
+
+
 if __name__ == '__main__':
     pytest.main([__file__, '-v'])

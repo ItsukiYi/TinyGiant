@@ -621,12 +621,16 @@ _CLEANUP_MIN_SIM = 0.60  # 兼容保留（v3 用质心，不再拆分）
 
 
 def cleanup_persons() -> dict:
-    """v3 清理：删除 count=0 或 prototype 为空的人物。返回清理报告。"""
+    """清理人物库：删除 count=0 或 prototype 为空的人物。返回清理报告。
+    已确认/已命名的人物（含用户手动新建但尚未提取到人脸特征的）永不清理，
+    避免把用户刚建好的人物删掉、导致照片的 person_id 变成悬空引用。"""
     with _persons_lock:
         persons = _load_persons()
         removed = []
         for pid, pdata in list(persons['persons'].items()):
             if pdata.get('count', 0) <= 0 or not _person_proto(pdata):
+                if pdata.get('confirmed') or pdata.get('name'):
+                    continue
                 del persons['persons'][pid]
                 removed.append(int(pid))
         if removed:
