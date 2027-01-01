@@ -965,8 +965,11 @@ def _save_roles(roles: dict) -> None:
 
 def _merge_persons(src_id: int, dst_id: int):
     """合并 src→dst（v4 多示例模型）：dst 质心 = 两质心按 count 加权平均并归一化，
-    示例列表合并（截取上限），删除 src。"""
+    示例列表合并（截取上限），删除 src。src_id == dst_id 时直接返回 False（自合并
+    曾在「先取 dst、再删除 src」的实现里把人物自己删掉）。"""
     import numpy as np
+    if src_id == dst_id:
+        return False
     with _persons_lock:
         persons = _load_persons()
         sk, dk = str(src_id), str(dst_id)
@@ -993,7 +996,9 @@ def _merge_persons(src_id: int, dst_id: int):
         # 命名优先保留已确认的名字
         if not dst.get('name') and src.get('name'):
             dst['name'] = src.get('name', '')
-        dst['confirmed'] = bool(dst.get('name', ''))
+        # 任一方已确认/已命名 → 合并结果仍视为已确认（不再让清理误删）
+        dst['confirmed'] = bool(dst.get('confirmed') or src.get('confirmed')
+                                or dst.get('name') or src.get('name'))
         del persons['persons'][sk]
         _save_persons(persons)
     with session.lock:
@@ -1001,6 +1006,10 @@ def _merge_persons(src_id: int, dst_id: int):
             for p in g:
                 if p.person_id == src_id:
                     p.person_id = dst_id
+                if src_id in (p.group_pids or []):
+                    p.group_pids = sorted({dst_id if x == src_id else x for x in p.group_pids})
+                    if p.is_group and len(p.group_pids) < 2:
+                        p.is_group = False
         save_state(session.scan_root, session.groups)
     return True
 

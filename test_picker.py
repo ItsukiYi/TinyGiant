@@ -2436,5 +2436,279 @@ def test_person_role_create_assign_cleanup_flow(tmp_path, monkeypatch):
         srv.shutdown()
 
 
+def test_merge_persons_direction_and_self_merge(tmp_path, monkeypatch):
+    """合并方向：_merge_persons(src, dst) 保留 dst、删除 src，src 的照片（含合照参与者）
+    改挂到 dst；自合并不得删除人物；目标不存在时失败且不改数据。"""
+    _isolate_global_state(monkeypatch, tmp_path)
+    P._save_persons({'version': 4, 'persons': {
+        '1': {'name': '源', 'confirmed': True, 'prototype': [1.0, 0.0], 'embeddings': [[1.0, 0.0]], 'count': 2},
+        '2': {'name': '目标', 'confirmed': True, 'prototype': [0.0, 1.0], 'embeddings': [[0.0, 1.0]], 'count': 3},
+    }, 'next_id': 3})
+    d = tmp_path / 'album'; d.mkdir()
+    p1 = P.Photo(d / 'a.jpg'); p1.person_id = 1
+    p2 = P.Photo(d / 'b.jpg'); p2.person_id = 2
+    g = P.Photo(d / 'g.jpg'); g.person_id = 1; g.is_group = True; g.group_pids = [1, 2]
+    monkeypatch.setattr(P.session, 'groups', [[p1, p2, g]])
+    monkeypatch.setattr(P.session, 'scan_root', str(d))
+    assert P._merge_persons(1, 2) is True
+    db = P._load_persons()['persons']
+    assert '1' not in db and '2' in db and db['2']['name'] == '目标'
+    assert p1.person_id == 2 and p2.person_id == 2
+    assert g.group_pids == [2] and g.is_group is False   # 不残留已删除人物 id
+    # 自合并不得把人物删掉
+    assert P._merge_persons(2, 2) is False
+    assert '2' in P._load_persons()['persons']
+    # 目标不存在：失败且源保留
+    assert P._merge_persons(2, 99) is False
+    assert '2' in P._load_persons()['persons']
+    # 目标是无名但已确认（手动新建）人物，合并未确认源后仍保持 confirmed
+    P._save_persons({'version': 4, 'persons': {
+        '3': {'name': '', 'confirmed': True, 'prototype': None, 'embeddings': [], 'count': 0},
+        '4': {'name': '', 'confirmed': False, 'prototype': [0.0, 1.0], 'embeddings': [[0.0, 1.0]], 'count': 1},
+    }, 'next_id': 5})
+    assert P._merge_persons(4, 3) is True
+    db = P._load_persons()['persons']
+    assert '4' not in db and db['3']['confirmed'] is True and db['3']['prototype'] is not None
+
+
+def test_api_rejects_malformed_person_role_payloads(tmp_path, monkeypatch):
+    """反例测试：畸形/边界请求必须得到明确的 400 JSON 与可读错误信息（不是 500 堆栈），
+    不得创建孤儿人物/角色、不得把字符串 ids 逐字符当照片 id、不得把合并方向搞反
+    或在自合并时删掉人物。"""
+    import threading, urllib.request, urllib.error
+    _isolate_global_state(monkeypatch, tmp_path)
+    root = tmp_path / 'camera'; root.mkdir()
+    alb = root / 'albumA'; alb.mkdir()
+    for i in range(1, 4):
+        _make_jpg(alb / f'DSC{i:04d}.jpg', f'2024:01:01 10:00:0{i}')
+    P._save_roots([str(root)])
+    P._save_albums({'version': 1, 'albums': [{'path': str(alb), 'name': 'albumA'}]})
+    _setattr(monkeypatch, P, '_manual_person_embeddings', lambda photos: [])
+
+    srv = P.ThreadingHTTPServer(('127.0.0.1', 0), P.Handler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f'http://127.0.0.1:{port}'
+
+    def raw(method, path, data=None):
+        req = urllib.request.Request(base + path, method=method,
+                                     data=(data.encode('utf-8') if isinstance(data, str) else data))
+        if data is not None:
+            req.add_header('Content-Type', 'application/json')
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return r.status, r.read().decode('utf-8', errors='replace')
+        except urllib.error.HTTPError as e:
+            return e.code, e.read().decode('utf-8', errors='replace')
+
+    def post(path, obj):
+        st, b = raw('POST', path, json.dumps(obj))
+        return st, json.loads(b)
+
+    def get(path):
+        return json.loads(raw('GET', path)[1])
+
+    try:
+        st, d = post('/api/scan', {'directory': str(alb)})
+        assert st == 200 and d['ok']
+        ids = [p['id'] for g in d['groups'] for p in g]
+        assert len(ids) == 3
+
+        # 非法 JSON / 非对象 JSON → 400 可读错误
+        for bad in ('[]', '{bad', '"str"', '123'):
+            st, b = raw('POST', '/api/reassign', bad)
+            assert st == 400 and json.loads(b)['ok'] is False, (bad, st, b)
+        # 类型混淆：ids 是字符串（"012" 会被逐字符当成 id 0/1/2）→ 拒绝
+        for ep in ('/api/reassign', '/api/assign_role'):
+            act = 'create_person' if ep == '/api/reassign' else 'create'
+            st, d = post(ep, {'action': act, 'name': 'x', 'ids': '012'})
+            assert st == 400 and d['ok'] is False, (ep, st, d)
+        # 不存在的照片 id / 全部为垃圾 → 400，不创建孤儿人物/角色
+        for bad in ([99999], [10, 'abc'], ['abc'], [None, True], []):
+            st, d = post('/api/reassign', {'action': 'create_person', 'name': 'orb', 'ids': bad})
+            assert st == 400 and d['ok'] is False, (bad, st, d)
+            st, d = post('/api/assign_role', {'action': 'create', 'name': 'orb', 'ids': bad})
+            assert st == 400 and d['ok'] is False, (bad, st, d)
+        assert get('/api/persons')['persons'] == []
+        assert get('/api/roles')['roles'] == []
+
+        # 重复 ids 只算一张（不能一次操作把同一张算两次）
+        st, d = post('/api/reassign', {'action': 'create_person', 'name': '重复',
+                                       'ids': [ids[0], ids[0], str(ids[0])]})
+        assert st == 200 and d['count'] == 1 and d['id'] == 1
+        st, d = post('/api/assign_role', {'action': 'create', 'name': '重复角色', 'ids': [ids[0], ids[0]]})
+        assert st == 200 and d['count'] == 1 and d['id'] == 1
+        # 新人物已存在（confirmed），不应因清理被删
+        assert get('/api/cleanup')['cleaned'] == 0
+
+        # 缺字段 / 非法 id / 错误类型：一律 400 JSON，不是 500
+        bad_calls = [
+            ('/api/reassign', {'action': 'rename'}),
+            ('/api/reassign', {'action': 'rename', 'id': 'abc', 'name': 'x'}),
+            ('/api/reassign', {'action': 'rename', 'id': 999, 'name': 'x'}),
+            ('/api/reassign', {'action': 'merge'}),
+            ('/api/reassign', {'action': 'merge', 'id': 1}),
+            ('/api/reassign', {'action': 'merge', 'id': 1, 'target_id': 999}),
+            ('/api/reassign', {'action': 'delete'}),
+            ('/api/reassign', {'action': 'delete', 'id': 999}),
+            ('/api/reassign', {'ids': '12', 'person_id': None}),
+            ('/api/reassign', {'ids': [99999], 'person_id': 1}),
+            ('/api/reassign', {'ids': [ids[1]], 'person_id': 'abc'}),
+            ('/api/assign_role', {'action': 'rename'}),
+            ('/api/assign_role', {'action': 'rename', 'id': 999, 'name': 'x'}),
+            ('/api/assign_role', {'action': 'delete'}),
+            ('/api/assign_role', {'action': 'delete', 'id': 999}),
+            ('/api/assign_role', {'ids': [ids[1]], 'role_id': 'abc'}),
+            ('/api/assign_role', {'ids': [99999], 'role_id': 1}),
+            ('/api/scan', {'directory': 123}),
+            ('/api/toggle', {'id': 'abc', 'keep': True}),
+        ]
+        for ep, body in bad_calls:
+            st, d = post(ep, body)
+            assert st == 400 and d.get('ok') is False and isinstance(d.get('error'), str), (ep, body, st, d)
+        # 以上失败请求未改动数据：人物 1 仍在、角色 1 仍在、照片归属未被污染
+        assert [p['id'] for p in get('/api/persons')['persons']] == [1]
+        data = get('/api/data')
+        flat = [p for g in data['groups'] for p in g]
+        assert [p['person_id'] for p in flat] == [1, None, None]
+        assert [p['role_id'] for p in flat] == [1, None, None]
+
+        # GET 参数非法 → 400 JSON（而不是 500 HTML 堆栈页）
+        st, b = raw('GET', '/api/person_photos?pid=abc')
+        assert st == 400 and json.loads(b)['ok'] is False
+        st, b = raw('GET', '/api/person_photos?pid=')
+        assert st == 200 and json.loads(b)['ok'] is False
+
+        # 合并方向：id=源、target_id=目标 → 目标保留（名字/照片归目标），源删除
+        st, d = post('/api/reassign', {'action': 'create_person', 'name': 'ALPHA', 'ids': [ids[0]]})
+        pa = d['id']
+        st, d = post('/api/reassign', {'action': 'create_person', 'name': 'BETA', 'ids': [ids[2]]})
+        pb = d['id']
+        st, d = post('/api/reassign', {'action': 'merge', 'id': pa, 'target_id': pb})
+        assert st == 200 and d['ok'] is True
+        plist = get('/api/persons')['persons']
+        assert pa not in [p['id'] for p in plist] and pb in [p['id'] for p in plist]
+        target = next(p for p in plist if p['id'] == pb)
+        assert target['name'] == 'BETA' and target['count'] == 2
+        flat = [p for g in get('/api/data')['groups'] for p in g]
+        assert flat[0]['person_id'] == pb and flat[2]['person_id'] == pb
+        # 自合并 → 400，人物仍在
+        st, d = post('/api/reassign', {'action': 'merge', 'id': pb, 'target_id': pb})
+        assert st == 400 and d['ok'] is False
+        assert pb in [p['id'] for p in get('/api/persons')['persons']]
+        # 角色删除：清理照片 role_id；之后同一 id 再删 → 400
+        st, d = post('/api/assign_role', {'action': 'delete', 'id': 1})
+        assert st == 200 and d['ok'] is True
+        flat = [p for g in get('/api/data')['groups'] for p in g]
+        assert flat[0]['role_id'] is None
+        st, d = post('/api/assign_role', {'action': 'delete', 'id': 1})
+        assert st == 400 and d['ok'] is False
+    finally:
+        srv.shutdown()
+
+
+def test_delete_export_require_boolean_confirmed_and_validate(tmp_path, monkeypatch):
+    """反例：confirmed 必须是 JSON 布尔 true 才会真正删除/导出（字符串 "false"/1/None
+    一律按预览处理）；删除模式/类型非法返回 400；合法确认后行为保持正常。"""
+    import threading, urllib.request, urllib.error
+    _isolate_global_state(monkeypatch, tmp_path)
+    root = tmp_path / 'camera'; root.mkdir()
+    alb = root / 'albumA'; alb.mkdir()
+    for i in (1, 2):
+        _make_jpg(alb / f'DSC{i:04d}.jpg', f'2024:01:01 10:00:0{i}')
+        (alb / f'DSC{i:04d}.ARW').write_bytes(b'raw' * 40)
+    P._save_roots([str(root)])
+    P._save_albums({'version': 1, 'albums': [{'path': str(alb), 'name': 'albumA'}]})
+    # 不加载真实人脸模型（resolve_person 的畸形参数校验发生在找人物特征之前）
+    monkeypatch.setattr(P.Handler, '_get_local_person_embeddings', lambda self, pid: [])
+
+    srv = P.ThreadingHTTPServer(('127.0.0.1', 0), P.Handler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f'http://127.0.0.1:{port}'
+
+    def post(path, obj):
+        req = urllib.request.Request(base + path, data=json.dumps(obj).encode(),
+                                     headers={'Content-Type': 'application/json'})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return r.status, json.loads(r.read().decode())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read().decode())
+
+    try:
+        st, d = post('/api/scan', {'directory': str(alb)})
+        assert st == 200 and d['ok']
+        photos = [p for g in d['groups'] for p in g]
+        kept = photos[0]['id']
+        # keep 也必须是严格布尔：字符串 "false" 不能被当成选中
+        st, d = post('/api/toggle', {'id': kept, 'keep': 'false'})
+        assert st == 200 and d['ok']
+        d2 = json.loads(urllib.request.urlopen(base + '/api/data', timeout=10).read().decode())
+        assert all(p['keep'] is False for g in d2['groups'] for p in g)
+        st, d = post('/api/toggle', {'id': kept, 'keep': True})
+        assert st == 200 and d['ok']
+
+        # confirmed 非严格布尔 → 只返回预览，绝不动文件
+        for c in ('false', 'true', 1, None):
+            st, d = post('/api/delete', {'confirmed': c, 'mode': 'unselected', 'types': ['JPG', 'ARW']})
+            assert st == 200 and d.get('ready') is True and 'deleted' not in d, (c, st, d)
+            assert d['to_delete_count'] == 2
+            assert all((alb / f).exists() for f in ('DSC0001.jpg', 'DSC0002.jpg', 'DSC0001.ARW', 'DSC0002.ARW'))
+        # 非法 mode/types → 400 可读错误
+        bad_del = [
+            {'mode': 'nonsense'}, {'mode': ['unselected']}, {'types': 'JPG'},
+            {'types': [123]}, {'types': []}, {'types': None},
+        ]
+        for extra in bad_del:
+            st, d = post('/api/delete', {'confirmed': False, 'mode': 'unselected', 'types': ['JPG'], **extra})
+            assert st == 400 and d.get('ok') is False, (extra, st, d)
+        assert (alb / 'DSC0002.jpg').exists()
+
+        # 导出：confirmed 非布尔 → 预览且不创建挑选目录
+        for c in ('false', 1, 'true', None):
+            st, d = post('/api/export', {'confirmed': c})
+            assert st == 200 and d.get('ready') is True and d['count'] == 1, (c, st, d)
+            assert not list(alb.glob('挑选_*'))
+        # 确认导出：布尔 true → 实际写入
+        st, d = post('/api/export', {'confirmed': True})
+        assert st == 200 and d.get('done') is True and d['count'] == 1
+        exp = list(alb.glob('挑选_*'))
+        assert exp and (exp[0] / 'DSC0001.ARW').exists() and not (exp[0] / 'DSC0002.ARW').exists()
+
+        # 其它端点对畸形输入的 400/可读错误
+        for ep, body in [
+            ('/api/archive', {'path': 123, 'state': 'tidied'}),
+            ('/api/archive', {'path': ['x']}),
+            ('/api/albums', {'action': 'add', 'path': 123}),
+            ('/api/albums', {'action': 'remove', 'path': 123}),
+            ('/api/resolve_person', {'local_id': 'abc'}),
+            ('/api/resolve_person', {'local_id': 1, 'target_id': 'abc'}),
+            ('/api/resolve_person', {'local_id': 1, 'target_id': 999}),
+        ]:
+            st, d = post(ep, body)
+            assert st == 400 and d.get('ok') is False, (ep, body, st, d)
+        st, d = post('/api/resolve_person', {'local_id': 1})
+        assert st == 200 and d.get('ok') is False   # 合法 id 但本地无此人物簇
+        st, d = post('/api/pregen', {'mode': 'bogus'})
+        assert st == 200 and d.get('ok') is False
+        assert sorted(p.name for p in alb.iterdir() if p.is_file()) == sorted(
+            ['DSC0001.jpg', 'DSC0001.ARW', 'DSC0002.jpg', 'DSC0002.ARW'])
+
+        # 真正确认删除：仅未选中的 DSC0002.jpg/.ARW 被移入回收站，选中的 1 保留
+        st, d = post('/api/delete', {'confirmed': True, 'mode': 'unselected', 'types': ['JPG', 'ARW']})
+        assert st == 200 and d.get('done') is True and d['deleted'] == 2
+        assert (alb / 'DSC0001.jpg').exists() and (alb / 'DSC0001.ARW').exists()
+        assert not (alb / 'DSC0002.jpg').exists() and not (alb / 'DSC0002.ARW').exists()
+        # 被删文件在 _tg_trash 下可找回（不是永久 unlink）
+        trash = list(alb.glob('_tg_trash/*/DSC0002.*'))
+        assert len(trash) == 2
+        d = json.loads(urllib.request.urlopen(base + '/api/data', timeout=10).read().decode())
+        left = [p for g in d['groups'] for p in g]
+        assert [p['name'] for p in left] == ['DSC0001.jpg']
+    finally:
+        srv.shutdown()
+
+
 if __name__ == '__main__':
     pytest.main([__file__, '-v'])

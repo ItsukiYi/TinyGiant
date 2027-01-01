@@ -2241,7 +2241,12 @@ class Handler(BaseHTTPRequestHandler):
             p = urlparse(self.path)
             # /api/browse 不需要读取 body
             if p.path == '/api/browse':   return self.api_browse()
-            body = self._read_json()
+            try:
+                body = self._read_json()
+            except Exception:
+                return self._json({'ok': False, 'error': '请求体不是合法的 JSON'}, 400)
+            if not isinstance(body, dict):
+                return self._json({'ok': False, 'error': '请求体必须是 JSON 对象'}, 400)
             if p.path == '/api/toggle':   return self.api_toggle(body)
             if p.path == '/api/delete':   return self.api_delete(body)
             if p.path == '/api/scan':     return self.api_scan(body)
@@ -2630,9 +2635,11 @@ class Handler(BaseHTTPRequestHandler):
         """GET /api/person_photos?pid=1 → 跨目录返回该人物在所有相册的照片列表。
         经 load_state 归一化（相对键/相册移动改名后的旧绝对键都能还原为真实绝对路径）。"""
         pid = q.get('pid', [None])[0]
-        if pid is None:
+        if pid is None or str(pid).strip() == '':
             return self._json({'ok': False, 'error': 'pid required'})
-        pid = int(pid)
+        pid = self._parse_int(pid)
+        if pid is None:
+            return self._bad_req('pid 无效')
         results = []
         for alb, fp, rec, _pids in _iter_album_person_photos(pid):
             results.append({'path': str(fp), 'name': fp.name,
@@ -2649,54 +2656,137 @@ class Handler(BaseHTTPRequestHandler):
         """GET /api/cleanup → 清洗全局人物库（拆分污染 person）。"""
         return self._json(cleanup_persons())
 
+    def _bad_req(self, msg):
+        return self._json({'ok': False, 'error': msg}, 400)
+
+    def _parse_int(self, val):
+        """宽松的整数 id 解析：bool / 非法字符串 / 非数字 → None。"""
+        if val is None or isinstance(val, bool):
+            return None
+        try:
+            return int(val)
+        except (TypeError, ValueError):
+            return None
+
+    def _clean_name(self, raw):
+        if raw is None:
+            return ''
+        s = raw if isinstance(raw, str) else str(raw)
+        return s.strip()[:100]
+
+    def _valid_photo_ids(self, body):
+        """校验 body.ids：必须是数组；返回 (当前会话中真实存在的照片 id 列表(去重保序), 错误)。
+        非数组（如字符串 "12" 会被逐字符误当成 id）、bool、无法转整数的元素一律拒绝/忽略。"""
+        raw = body.get('ids', [])
+        if raw is None:
+            raw = []
+        if not isinstance(raw, (list, tuple)):
+            return [], 'ids 必须是照片 id 数组'
+        out, seen = [], set()
+        for x in raw:
+            if isinstance(x, bool) or not isinstance(x, (int, str)):
+                continue
+            try:
+                tid = int(x)
+            except (TypeError, ValueError):
+                continue
+            if tid in seen:
+                continue
+            seen.add(tid)
+            if get_photo_by_id(tid) is not None:
+                out.append(tid)
+        return out, None
+
     def api_reassign(self, body):
         """POST /api/reassign {ids, person_id, action?, target_id?, name?}"""
         action = body.get('action', 'reassign')
         if action == 'create_person':
-            # 新建人物并可直接指定所选照片（ids）；空人物不会出现在分类栏，要求至少指定一张照片
-            ids = [int(x) for x in (body.get('ids') or [])]
+            # 新建人物并可直接指定所选照片（ids）；只接受当前相册中真实存在的照片 id
+            ids, ids_err = self._valid_photo_ids(body)
+            if ids_err:
+                return self._bad_req(ids_err)
             if not ids:
-                return self._json({'ok': False,
-                                   'error': '请先点「✎ 指定」选中至少一张照片，再新建人物并指定'}, 400)
+                return self._bad_req('请先点「✎ 指定」选中至少一张当前相册中的照片，再新建人物并指定')
+            name = self._clean_name(body.get('name'))
             with _persons_lock:
                 persons = _load_persons()
                 pid = persons['next_id']
                 # 与 v4 人物结构统一；手动新建即确认（清理人物库不会误删）
-                name = body.get('name', '') or ''
                 persons['persons'][str(pid)] = {'embeddings': [], 'count': 0,
                     'exemplar': '', 'name': name, 'confirmed': True, 'prototype': None}
                 persons['next_id'] = pid + 1
                 _save_persons(persons)
             assigned = self._assign_person(ids, pid)
+            if assigned == 0:
+                # 回滚：一张都没指定成功时不留下空人物（否则它不可见且永远占编号）
+                with _persons_lock:
+                    persons = _load_persons()
+                    persons['persons'].pop(str(pid), None)
+                    _save_persons(persons)
+                return self._bad_req('所选照片不在当前相册中，未创建人物')
             return self._json({'ok': True, 'id': pid, 'count': assigned})
         if action == 'rename':
-            _rename_person(int(body['id']), body.get('name', ''))
+            pid = self._parse_int(body.get('id'))
+            if pid is None:
+                return self._bad_req('人物 id 无效')
+            if str(pid) not in _load_persons().get('persons', {}):
+                return self._bad_req('人物不存在，可能已被清理或删除')
+            _rename_person(pid, self._clean_name(body.get('name')))
             return self._json({'ok': True})
         if action == 'merge':
-            ok = _merge_persons(int(body['target_id']), int(body['id']))
-            return self._json({'ok': ok})
+            src = self._parse_int(body.get('id'))
+            dst = self._parse_int(body.get('target_id'))
+            if src is None or dst is None:
+                return self._bad_req('合并需要有效的 id 与 target_id')
+            if src == dst:
+                return self._bad_req('不能把人物合并到自身')
+            persons = _load_persons().get('persons', {})
+            if str(src) not in persons:
+                return self._bad_req('源人物不存在，可能已被清理或合并')
+            if str(dst) not in persons:
+                return self._bad_req('目标人物不存在，可能已被清理或合并')
+            # 方向：把 id（源）合并到 target_id（目标），目标人物保留
+            ok = _merge_persons(src, dst)
+            if not ok:
+                return self._bad_req('合并失败：人物不存在或数据异常')
+            return self._json({'ok': True})
         if action == 'delete':
+            pid = self._parse_int(body.get('id'))
+            if pid is None:
+                return self._bad_req('人物 id 无效')
             with _persons_lock:
                 persons = _load_persons()
-                persons['persons'].pop(str(body['id']), None)
+                if str(pid) not in persons['persons']:
+                    return self._bad_req('人物不存在')
+                persons['persons'].pop(str(pid), None)
                 _save_persons(persons)
             with session.lock:
                 for g in session.groups:
                     for p in g:
-                        if p.person_id == body['id']:
+                        if p.person_id == pid:
                             p.person_id = None
+                        gp = sorted({x for x in (p.group_pids or []) if x != pid})
+                        p.group_pids = gp
+                        if p.is_group and len(gp) < 2:
+                            p.is_group = False
                 save_state(session.scan_root, session.groups)
             return self._json({'ok': True})
         # 默认：批量改 person_id
-        ids = body.get('ids', [])
+        ids, ids_err = self._valid_photo_ids(body)
+        if ids_err:
+            return self._bad_req(ids_err)
+        raw_ids = body.get('ids')
+        if isinstance(raw_ids, (list, tuple)) and raw_ids and not ids:
+            return self._bad_req('所选照片不在当前相册中')
         pid = body.get('person_id')
         if pid is not None:
-            try:
-                pid = int(pid)
-            except (TypeError, ValueError):
-                return self._json({'ok': False, 'error': 'person_id 无效'}, 400)
+            pid = self._parse_int(pid)
+            if pid is None:
+                return self._bad_req('person_id 无效')
             if str(pid) not in _load_persons().get('persons', {}):
-                return self._json({'ok': False, 'error': '人物不存在，可能已被清理或删除'}, 400)
+                return self._bad_req('人物不存在，可能已被清理或删除')
+        if not ids:
+            return self._json({'ok': True, 'count': 0})
         assigned = self._assign_person(ids, pid)
         return self._json({'ok': True, 'count': assigned})
 
@@ -2732,54 +2822,68 @@ class Handler(BaseHTTPRequestHandler):
         """POST /api/assign_role {ids: [photo_id...], role_id: int|null, action?, name?}"""
         action = body.get('action', 'assign')
         if action == 'create':
-            ids = [int(x) for x in (body.get('ids') or [])]
+            ids, ids_err = self._valid_photo_ids(body)
+            if ids_err:
+                return self._bad_req(ids_err)
             if not ids:
-                return self._json({'ok': False,
-                                   'error': '请先点「✎ 指定」选中至少一张照片，再新建角色并指定'}, 400)
+                return self._bad_req('请先点「✎ 指定」选中至少一张当前相册中的照片，再新建角色并指定')
+            name = self._clean_name(body.get('name'))
             with _persons_lock:
                 roles = _load_roles()
                 rid = roles['next_id']
-                roles['roles'][str(rid)] = {'name': body.get('name', ''), 'exemplars': [], 'color': _person_color(rid + 100)}
+                roles['roles'][str(rid)] = {'name': name, 'exemplars': [], 'color': _person_color(rid + 100)}
                 roles['next_id'] = rid + 1
                 _save_roles(roles)
             # 复用角色指定逻辑（同时写入 exemplars 与 photos.role_id）
-            new_body = dict(body)
-            new_body['action'] = 'assign'
-            new_body['role_id'] = rid
-            new_body['ids'] = ids
-            return self._api_assign_role_impl(new_body, rid)
+            return self._api_assign_role_impl({'ids': ids, 'role_id': rid})
         if action == 'rename':
-            _rename_role(int(body['id']), body.get('name', ''))
+            rid = self._parse_int(body.get('id'))
+            if rid is None:
+                return self._bad_req('角色 id 无效')
+            if str(rid) not in _load_roles().get('roles', {}):
+                return self._bad_req('角色不存在')
+            _rename_role(rid, self._clean_name(body.get('name')))
             return self._json({'ok': True})
         if action == 'delete':
+            rid = self._parse_int(body.get('id'))
+            if rid is None:
+                return self._bad_req('角色 id 无效')
             with _persons_lock:
                 roles = _load_roles()
-                roles['roles'].pop(str(body['id']), None)
+                if str(rid) not in roles['roles']:
+                    return self._bad_req('角色不存在')
+                roles['roles'].pop(str(rid), None)
                 _save_roles(roles)
             with session.lock:
                 for g in session.groups:
                     for p in g:
-                        if p.role_id == body['id']:
+                        if p.role_id == rid:
                             p.role_id = None
                 save_state(session.scan_root, session.groups)
             return self._json({'ok': True})
-        rid = body.get('role_id')
-        return self._api_assign_role_impl(body, rid)
+        return self._api_assign_role_impl(body)
 
-    def _api_assign_role_impl(self, body, rid):
-        ids = body.get('ids', [])
+    def _api_assign_role_impl(self, body):
+        ids, ids_err = self._valid_photo_ids(body)
+        if ids_err:
+            return self._bad_req(ids_err)
+        raw_ids = body.get('ids')
+        if isinstance(raw_ids, (list, tuple)) and raw_ids and not ids:
+            return self._bad_req('所选照片不在当前相册中')
+        rid = body.get('role_id')
         if rid is not None:
-            try:
-                rid = int(rid)
-            except (TypeError, ValueError):
-                return self._json({'ok': False, 'error': 'role_id 无效'}, 400)
+            rid = self._parse_int(rid)
+            if rid is None:
+                return self._bad_req('role_id 无效')
             if str(rid) not in _load_roles().get('roles', {}):
-                return self._json({'ok': False, 'error': '角色不存在，可能已被删除'}, 400)
+                return self._bad_req('角色不存在，可能已被删除')
+        assigned = 0
         with session.lock:
             for tid in ids:
-                p = get_photo_by_id(int(tid))
+                p = get_photo_by_id(tid)
                 if p:
                     p.role_id = rid
+                    assigned += 1
                     # 标注 exemplar（存路径供角色识别用）
                     if rid is not None:
                         with _persons_lock:
@@ -2794,14 +2898,18 @@ class Handler(BaseHTTPRequestHandler):
                                         exs[:] = exs[-10:]
                                 _save_roles(roles)
             save_state(session.scan_root, session.groups)
-        return self._json({'ok': True, 'count': len(ids), 'id': rid})
+        return self._json({'ok': True, 'count': assigned, 'id': rid})
 
     def api_toggle(self, body):
-        keep = body.get('keep', False)
+        # 严格布尔：避免字符串 "false" 被当成 True 把照片标成选中
+        keep = body.get('keep') is True
         pid = body.get('id')
         with session.lock:
             if pid is not None:
-                p = get_photo_by_id(int(pid))
+                pid = self._parse_int(pid)
+                if pid is None:
+                    return self._bad_req('照片 id 无效')
+                p = get_photo_by_id(pid)
                 if p:
                     p.keep = keep
                     save_state(session.scan_root, session.groups)
@@ -2819,7 +2927,8 @@ class Handler(BaseHTTPRequestHandler):
     def api_scan(self, body):
         global _global_root_cache
         directory = body.get('directory', '')
-        if not directory or not Path(directory).is_absolute() or not Path(directory).is_dir():
+        if (not isinstance(directory, str) or not directory
+                or not Path(directory).is_absolute() or not Path(directory).is_dir()):
             return self._json({'ok': False, 'error': '目录不存在或非绝对路径'}, 400)
         session.scan_root = str(Path(directory).resolve())
         session.current_dir = str(Path(directory).resolve())
@@ -2975,17 +3084,22 @@ class Handler(BaseHTTPRequestHandler):
         - 无 target_id：用该人物 prototype 匹配全局 confirmed 人物，返回候选
         - 有 target_id：归并到 target_id（或命名注册），更新本文件夹照片 person_id"""
         import numpy as np
-        local_id = body.get('local_id')
+        local_id = self._parse_int(body.get('local_id'))
         if local_id is None:
-            return self._json({'ok': False, 'error': 'local_id required'})
-        local_id = int(local_id)
+            return self._bad_req('local_id 无效')
+        target_raw = body.get('target_id')
+        target_id = None
+        if target_raw is not None:
+            target_id = self._parse_int(target_raw)
+            if target_id is None:
+                return self._bad_req('target_id 无效')
+            if target_id > 0 and str(target_id) not in _load_persons().get('persons', {}):
+                return self._bad_req('目标人物不存在，可能已被清理或删除')
+        name = self._clean_name(body.get('name'))
         embs = self._get_local_person_embeddings(local_id)
         if not embs:
             return self._json({'ok': False, 'error': '未找到该人物的照片或 prototype'})
         rep = embs[0]
-
-        target_id = body.get('target_id')
-        name = body.get('name', '')
         if target_id is None:
             # 匹配全局 confirmed，返回候选
             pid, sim, _ = _match_person(rep, threshold=_PENDING_SIM)
@@ -3046,7 +3160,10 @@ class Handler(BaseHTTPRequestHandler):
         action = body.get('action', '')
         roots = _load_roots()
         if action == 'add':
-            p = (body.get('path') or '').strip()
+            raw_p = body.get('path')
+            if not isinstance(raw_p, str):
+                return self._bad_req('path 必须是目录路径字符串')
+            p = raw_p.strip()
             if not p:
                 return self._json({'ok': False, 'error': '缺少路径'})
             rp = Path(p).resolve()
@@ -3057,7 +3174,12 @@ class Handler(BaseHTTPRequestHandler):
                 roots.append(str(rp))
                 _save_roots(roots)
         elif action == 'remove':
-            p = (body.get('path') or '').strip()
+            raw_p = body.get('path')
+            if not isinstance(raw_p, str):
+                return self._bad_req('path 必须是目录路径字符串')
+            p = raw_p.strip()
+            if not p:
+                return self._bad_req('缺少路径')
             rp = Path(p).resolve()
             roots = [r for r in roots if Path(r).resolve() != rp]
             _save_roots(roots)
@@ -3076,7 +3198,10 @@ class Handler(BaseHTTPRequestHandler):
         设为 archived 时：互斥清除 tidied（移除 _tidied 后缀），删除 preview_full 缓存（保留 thumb）。
         设为 tidied 时：若文件夹已带 _archive 后缀则拒绝（须先取消归档）。
         返回最新跨根相册索引（带 state 字段）。"""
-        p = (body.get('path') or '').strip()
+        raw_p = body.get('path')
+        if not isinstance(raw_p, str):
+            return self._bad_req('path 必须是目录路径字符串')
+        p = raw_p.strip()
         if not p:
             return self._json({'ok': False, 'error': '缺少路径'})
         rp = Path(p).resolve()
@@ -3157,7 +3282,8 @@ class Handler(BaseHTTPRequestHandler):
         # 增量导出：已存在于任意历史"挑选_*"目录（含最新目录）中的 ARW 不再重复导出
         already_names = _exported_arw_names(Path(session.current_dir))
         new_photos = [p for p in kept if p.raw.name not in already_names]
-        confirmed = body.get('confirmed', False)
+        # 只有布尔 true 才真正写入/复制；字符串 "false"/"0" 等一律视为预览，避免误触发
+        confirmed = body.get('confirmed') is True
         if not confirmed:
             # 预览：返回本次将新增的清单 + 已存在（将跳过）的统计
             already = [n for n in (p.raw.name for p in kept) if n in already_names]
@@ -3197,9 +3323,17 @@ class Handler(BaseHTTPRequestHandler):
                     'skipped': len(skipped), 'files': copied, 'already_count': prev_count})
 
     def api_delete(self, body):
-        confirmed = body.get('confirmed', False)
+        # 只有布尔 true 才真正删除；字符串 "false"/"0"/1 等一律按预览处理，避免误删
+        confirmed = body.get('confirmed') is True
         mode = body.get('mode', 'unselected')
+        if mode not in ('selected', 'unselected'):
+            return self._bad_req('mode 只能是 selected 或 unselected')
         types = body.get('types', ['JPG', 'HIF', 'ARW'])
+        if not isinstance(types, (list, tuple)) or not all(isinstance(t, str) for t in types):
+            return self._bad_req('types 必须是文件类型字符串数组（如 ["JPG","ARW"]）')
+        types = sorted({t.strip().upper() for t in types if t.strip()})
+        if not types:
+            return self._bad_req('请至少选择一种文件类型')
         with session.lock:
             del_list, keep_names = compute_delete_list(session.groups, mode, types)
         if not confirmed:

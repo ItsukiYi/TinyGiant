@@ -372,8 +372,8 @@ async function mergeDrop(dstId){
 async function mergePerson(srcId,dstId){
   const r=await fetch('/api/reassign',{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({action:'merge',id:srcId,target_id:dstId})});
-  const d=await r.json();
-  if(!d.ok){alert('合并失败');return}
+  const d=await r.json().catch(()=>({ok:false,error:'服务器返回异常'}));
+  if(!d.ok){alert('合并失败: '+(d.error||'未知错误'));return}
   await reloadData();
   await loadMergeSuggestions();
 }
@@ -412,7 +412,7 @@ async function assignToPerson(pid){
   const d=await r.json().catch(()=>({ok:false,error:'服务器返回异常'}));
   if(!d.ok){alert('指定失败: '+(d.error||'未知错误'));return}
   ASSIGN_SEL.clear();await reloadData();
-  document.getElementById('st').textContent=`已指定 ${ids.length} 张到该人物`;
+  document.getElementById('st').textContent=`已指定 ${d.count??ids.length} 张到该人物`;
 }
 async function assignToRole(rid){
   if(ASSIGN_SEL.size===0){alert('请先在「✎ 指定」模式下点选照片');return}
@@ -421,7 +421,7 @@ async function assignToRole(rid){
   const d=await r.json().catch(()=>({ok:false,error:'服务器返回异常'}));
   if(!d.ok){alert('指定失败: '+(d.error||'未知错误'));return}
   ASSIGN_SEL.clear();await reloadData();
-  document.getElementById('st').textContent=`已指定 ${ids.length} 张到该角色`;
+  document.getElementById('st').textContent=`已指定 ${d.count??ids.length} 张到该角色`;
 }
 async function createPerson(){
   if(!ASSIGN_MODE||ASSIGN_SEL.size===0){
@@ -433,7 +433,7 @@ async function createPerson(){
   const ids=[...ASSIGN_SEL];
   // 新建人物并立即把所选照片指定给它（空人物不会出现在当前相册分类栏）
   const r=await fetch('/api/reassign',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'create_person',name:name||'',ids:ids})});
-  const d=await r.json();
+  const d=await r.json().catch(()=>({ok:false,error:'服务器返回异常'}));
   if(d.ok){ASSIGN_SEL.clear();ASSIGN_MODE=false;await reloadData();document.getElementById('st').textContent=`已新建人物并指定 ${d.count} 张`}
   else alert('新建失败: '+(d.error||'未知错误'))
 }
@@ -446,7 +446,7 @@ async function createRole(){
   if(name===null) return;
   const ids=[...ASSIGN_SEL];
   const r=await fetch('/api/assign_role',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'create',name:name||'',ids:ids})});
-  const d=await r.json();
+  const d=await r.json().catch(()=>({ok:false,error:'服务器返回异常'}));
   if(d.ok){ASSIGN_SEL.clear();ASSIGN_MODE=false;await reloadData();document.getElementById('st').textContent=`已新建角色并指定 ${d.count} 张`}
   else alert('新建失败: '+(d.error||'未知错误'))
 }
@@ -1069,7 +1069,8 @@ async function execDel(){
   md.classList.add('on');
   mb.innerHTML='<div class="spin"></div><p style="text-align:center;color:#999">计算中…</p>';
   const r=await fetch('/api/delete',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({confirmed:false,mode:DEL_OPTS.mode,types:DEL_OPTS.types})});
-  const d=await r.json();
+  const d=await r.json().catch(()=>({ok:false,error:'服务器返回异常'}));
+  if(d.ok===false){mb.innerHTML='<p>'+esc(d.error||'删除失败')+'</p><div class="ma"><button class="btn btn-cancel" onclick="md.classList.remove(\'on\')">关闭</button></div>';return}
   if(!d.to_delete_count){mb.innerHTML='<p>没有需要删除的文件。</p><div class="ma"><button class="btn btn-cancel" onclick="md.classList.remove(\'on\')">关闭</button></div>';return}
   let fl=d.to_delete.map(f=>'<div>'+esc(f)+'</div>').join('');
   if(d.to_delete.length<d.to_delete_count)fl+=`<div style="color:#555">…还有${d.to_delete_count-d.to_delete.length}个文件</div>`;
@@ -1092,7 +1093,8 @@ async function execDelConfirm(){
   mb.innerHTML='<div class="spin"></div><p style="text-align:center;color:#999">正在删除…</p>';
   taskPend('删除文件…');pollTask();
   const r=await fetch('/api/delete',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({confirmed:true,mode:DEL_OPTS.mode,types:DEL_OPTS.types})});
-  const d=await r.json();
+  const d=await r.json().catch(()=>({ok:false,error:'服务器返回异常'}));
+  if(d.ok===false){mb.innerHTML='<h2 style="color:#e74c3c">删除失败</h2><p>'+esc(d.error||'未知错误')+'</p><div class="ma"><button class="btn btn-cancel" onclick="md.classList.remove(\'on\')">关闭</button></div>';return}
   mb.innerHTML=`<h2 style="color:#27ae60">完成</h2>
     <p>删除了 ${d.deleted} 个文件${d.errors?`，${d.errors}个失败`:''}</p>
     <div class="ma"><button class="btn refresh" onclick="location.reload()">刷新页面</button></div>`;
